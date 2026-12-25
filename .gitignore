@@ -6,3 +6,4 @@ src-tauri/.cargo/
 .env
 data/
 logs/
+.idea/
