@@ -1,0 +1,226 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+use crate::config::{AppConfigDto, WorkMode};
+use crate::coordinator::BridgeCoordinator;
+use crate::win_sys::{locate_sibling_hook_exe, install_global_plugin, plugin_status};
+
+#[derive(Clone)]
+struct ServerCtx {
+    coord: Arc<BridgeCoordinator>,
+    on_show_window: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_config_saved: Option<Arc<dyn Fn(AppConfigDto) + Send + Sync>>,
+}
+
+pub async fn spawn_local_http_server(
+    bind_addr: &str,
+    coord: Arc<BridgeCoordinator>,
+    on_show_window: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(SocketAddr, oneshot::Sender<()>), String> {
+    spawn_local_http_server_with_callbacks(bind_addr, coord, on_show_window, None).await
+}
+
+pub async fn spawn_local_http_server_with_callbacks(
+    bind_addr: &str,
+    coord: Arc<BridgeCoordinator>,
+    on_show_window: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_config_saved: Option<Arc<dyn Fn(AppConfigDto) + Send + Sync>>,
+) -> Result<(SocketAddr, oneshot::Sender<()>), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("无法监听本地端口 {}: {}", bind_addr, e))?;
+    let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+
+    let ctx = ServerCtx {
+        coord,
+        on_show_window,
+        on_config_saved,
+    };
+
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({"ok": true})) }))
+        .route("/api/dashboard", get(handle_dashboard))
+        .route("/api/status", get(handle_dashboard))
+        .route("/api/hook", post(handle_hook))
+        .route("/api/control", post(handle_control))
+        .route("/api/config", post(handle_save_config))
+        .route("/api/show", post(handle_show_window))
+        .layer(axum::middleware::from_fn(cors_middleware))
+        .with_state(ctx);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    Ok((local_addr, shutdown_tx))
+}
+
+async fn cors_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> impl IntoResponse {
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        add_cors_headers(resp.headers_mut());
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    add_cors_headers(resp.headers_mut());
+    resp
+}
+
+fn add_cors_headers(headers: &mut axum::http::HeaderMap) {
+    headers.insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
+    headers.insert(
+        "Access-Control-Allow-Methods",
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        "Access-Control-Allow-Headers",
+        HeaderValue::from_static("Content-Type"),
+    );
+}
+
+async fn handle_dashboard(State(ctx): State<ServerCtx>) -> Json<Value> {
+    let (installed, p_dir, h_exe) = plugin_status();
+    let st = ctx.coord.dashboard_state(
+        installed,
+        p_dir.to_string_lossy().to_string(),
+        h_exe.to_string_lossy().to_string(),
+    );
+    Json(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+}
+
+async fn handle_hook(State(ctx): State<ServerCtx>, Json(payload): Json<Value>) -> Json<Value> {
+    Json(ctx.coord.handle_hook_event(payload).await)
+}
+
+async fn handle_show_window(State(ctx): State<ServerCtx>) -> Json<Value> {
+    if let Some(cb) = ctx.on_show_window.as_ref() {
+        cb();
+    }
+    Json(json!({"ok": true}))
+}
+
+async fn handle_save_config(
+    State(ctx): State<ServerCtx>,
+    Json(cfg): Json<AppConfigDto>,
+) -> impl IntoResponse {
+    match ctx.coord.update_config(cfg.clone()) {
+        Ok(()) => {
+            if let Some(cb) = ctx.on_config_saved.as_ref() {
+                cb(cfg);
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"ok": true, "message": "配置已保存并重连飞书长连接"})),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "message": e})),
+        ),
+    }
+}
+
+async fn handle_control(
+    State(ctx): State<ServerCtx>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match action {
+        "set_mode" => {
+            let mode = match payload.get("mode").and_then(|v| v.as_str()) {
+                Some("notify_only") => WorkMode::NotifyOnly,
+                Some("paused") => WorkMode::Paused,
+                _ => WorkMode::Remote,
+            };
+            ctx.coord.set_mode(mode);
+            (
+                StatusCode::OK,
+                Json(json!({"ok": true, "message": format!("已切换为 {}", mode.label())})),
+            )
+        }
+        "send_test" => match ctx.coord.send_test_card().await {
+            Ok(msg) => (StatusCode::OK, Json(json!({"ok": true, "message": msg}))),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "message": e})),
+            ),
+        },
+        "release" => {
+            let ok = ctx.coord.release_pending();
+            let msg = if ok {
+                "已释放当前挂起任务回电脑端"
+            } else {
+                "当前没有挂起中的任务"
+            };
+            (StatusCode::OK, Json(json!({"ok": true, "message": msg})))
+        }
+        "resolve_text" => {
+            let instr = payload
+                .get("instruction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("批准并继续执行下一步计划");
+            let ok = ctx.coord.resolve_pending_with_instruction(instr);
+            let msg = if ok {
+                "已下发下一步指令至电脑会话"
+            } else {
+                "当前没有等待中的任务"
+            };
+            (StatusCode::OK, Json(json!({"ok": true, "message": msg})))
+        }
+        "clear_queue" => {
+            ctx.coord.clear_queued_instruction();
+            (StatusCode::OK, Json(json!({"ok": true, "message": "已清空排队指令"})))
+        }
+        "unbind" => {
+            ctx.coord.unbind_user();
+            (
+                StatusCode::OK,
+                Json(json!({"ok": true, "message": "已解除飞书手机绑定"})),
+            )
+        }
+        "reinstall_plugin" => {
+            if let Some(hook_exe) = locate_sibling_hook_exe() {
+                match install_global_plugin(None, &hook_exe) {
+                    Ok(dir) => (
+                        StatusCode::OK,
+                        Json(json!({"ok": true, "message": format!("已安装全局插件至 {}", dir.display())})),
+                    ),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"ok": false, "message": e})),
+                    ),
+                }
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"ok": false, "message": "未找到同目录下的 agy-feishu-hook.exe"})),
+                )
+            }
+        }
+        "clear_logs" => {
+            ctx.coord.clear_logs();
+            (StatusCode::OK, Json(json!({"ok": true})))
+        }
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "message": "未知操作"})),
+        ),
+    }
+}

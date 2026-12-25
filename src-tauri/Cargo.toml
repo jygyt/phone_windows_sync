@@ -1,0 +1,48 @@
+[package]
+name = "feishu-sync-client"
+version = "0.2.0"
+description = "Antigravity Windows <-> Android Feishu Bidirectional Sync Client (Rust + React Shadcn Admin)"
+edition = "2021"
+default-run = "feishu-sync-client"
+
+[lib]
+name = "feishu_sync_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "feishu-sync-client"
+path = "src/main.rs"
+
+[[bin]]
+name = "agy-feishu-hook"
+path = "src/bin/agy_hook.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+prost = "0.13"
+base64 = "0.22"
+axum = "0.7"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+async-trait = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = ["Win32_System_Power"] }
+
+[dev-dependencies]
+tempfile = "3"

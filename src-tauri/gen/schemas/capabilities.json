@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for Feishu Sync Admin main window","local":true,"windows":["main"],"permissions":["core:default"]}}
