@@ -4,6 +4,11 @@ src-tauri/target/
 src-tauri/.cargo/
 .cargo/
 .env
+.env.publish
+.env.local
+release/*.zip
+release/*-setup.exe
+release/*.msi
 data/
 logs/
 .idea/

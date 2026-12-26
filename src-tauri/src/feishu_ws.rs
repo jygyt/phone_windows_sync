@@ -92,10 +92,12 @@ async fn ws_supervisor_loop(
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap_or_default();
+    let mut backoff_sec: u64 = 3;
 
     loop {
         let creds = rx.borrow_and_update().clone();
         if creds.app_id.trim().is_empty() || creds.app_secret.trim().is_empty() {
+            backoff_sec = 3;
             coord.set_ws_status(
                 "disconnected",
                 "请在「飞书机器人配置」页面填入 App ID 与 App Secret",
@@ -108,40 +110,45 @@ async fn ws_supervisor_loop(
 
         coord.set_ws_status("connecting", "正在向 open.feishu.cn 申请长连接隧道...");
         let endpoint = tokio::select! {
-            _ = rx.changed() => continue,
+            _ = rx.changed() => { backoff_sec = 3; continue; },
             res = discover_ws_endpoint(&http, &creds) => res,
         };
 
         let (ws_url, service_id, mut ping_sec) = match endpoint {
             Ok(v) => v,
             Err(err) => {
+                let wait = backoff_sec.max(5);
+                backoff_sec = (backoff_sec * 2).min(30);
                 coord.set_ws_status("error", &err);
-                coord.log("ERROR", "feishu", &err);
+                coord.log("ERROR", "feishu", format!("{}（{}s 后重试）", err, wait));
                 tokio::select! {
-                    _ = rx.changed() => continue,
-                    _ = tokio::time::sleep(Duration::from_secs(8)) => continue,
+                    _ = rx.changed() => { backoff_sec = 3; continue; },
+                    _ = tokio::time::sleep(Duration::from_secs(wait)) => continue,
                 }
             }
         };
 
         let conn_res = tokio::select! {
-            _ = rx.changed() => continue,
+            _ = rx.changed() => { backoff_sec = 3; continue; },
             res = tokio_tungstenite::connect_async(&ws_url) => res,
         };
 
         let (ws_stream, _) = match conn_res {
             Ok(pair) => pair,
             Err(e) => {
-                let msg = format!("建立飞书 WebSocket 失败: {}", e);
+                let wait = backoff_sec;
+                backoff_sec = (backoff_sec * 2).min(30);
+                let msg = format!("建立飞书 WebSocket 失败: {}（{}s 后重试）", e, wait);
                 coord.set_ws_status("error", &msg);
                 coord.log("ERROR", "feishu", &msg);
                 tokio::select! {
-                    _ = rx.changed() => continue,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                    _ = rx.changed() => { backoff_sec = 3; continue; },
+                    _ = tokio::time::sleep(Duration::from_secs(wait)) => continue,
                 }
             }
         };
 
+        backoff_sec = 3;
         coord.set_ws_status("connected", "飞书官方 WebSocket 长连接实时在线");
         coord.log(
             "INFO",
@@ -436,11 +443,15 @@ async fn ws_supervisor_loop(
         }
 
         if !reload_triggered {
-            coord.set_ws_status("connecting", "连接中断，3 秒后自动重连飞书...");
+            let wait = backoff_sec;
+            backoff_sec = (backoff_sec * 2).min(30);
+            coord.set_ws_status("connecting", format!("连接中断，{} 秒后自动重连飞书...", wait));
             tokio::select! {
-                _ = rx.changed() => continue,
-                _ = tokio::time::sleep(Duration::from_secs(3)) => continue,
+                _ = rx.changed() => { backoff_sec = 3; continue; },
+                _ = tokio::time::sleep(Duration::from_secs(wait)) => continue,
             }
+        } else {
+            backoff_sec = 3;
         }
     }
 }

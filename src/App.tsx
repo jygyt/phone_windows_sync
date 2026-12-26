@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   EyeOff,
   Laptop,
@@ -31,7 +32,7 @@ import {
   Zap,
 } from "lucide-react";
 import { bridgeApi } from "./lib/bridge-api";
-import type { AppConfigDto, DashboardState, WorkMode } from "./lib/types";
+import type { AppConfigDto, DashboardState, UpdateStateSnapshot, WorkMode } from "./lib/types";
 import { cn } from "./lib/utils";
 import {
   Badge,
@@ -84,6 +85,10 @@ const EMPTY_CONFIG: AppConfigDto = {
   close_to_tray: true,
   command_guard: false,
   continuation_model: "pro",
+  update_base_url: "",
+  update_app_slug: "feishu-sync-admin",
+  update_channel: "stable",
+  auto_check_update: true,
 };
 
 export default function App() {
@@ -96,6 +101,8 @@ export default function App() {
   const [cmdOpen, setCmdOpen] = useState(false);
 
   const [state, setState] = useState<DashboardState | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateStateSnapshot | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<string | null>(null);
 
@@ -141,8 +148,14 @@ export default function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const data = await bridgeApi.getDashboardState();
+      const [data, upd] = await Promise.all([
+        bridgeApi.getDashboardState(),
+        bridgeApi.getUpdateState().catch(() => null),
+      ]);
       setState(data);
+      if (upd) {
+        setUpdateState(upd);
+      }
       setLoadErr(null);
       if (!formDirty) {
         setFormCfg(data.config);
@@ -197,6 +210,39 @@ export default function App() {
       notify(msg);
     } catch (err) {
       notify(`${err}`, "err");
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await bridgeApi.checkForUpdates();
+      setUpdateState(res);
+      notify(res.message || "已完成更新检查");
+    } catch (err) {
+      notify(`${err}`, "err");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    try {
+      const res = await bridgeApi.downloadUpdate();
+      setUpdateState(res);
+      notify(res.message || "更新包已校验就绪");
+    } catch (err) {
+      notify(`${err}`, "err");
+      fetchState();
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    try {
+      const msg = await bridgeApi.installDownloadedUpdate();
+      notify(msg);
+    } catch (err) {
+      notify(`安装失败：${err}`, "err");
     }
   };
 
@@ -263,6 +309,16 @@ export default function App() {
         label: "向安卓飞书发送测试控制卡片",
         icon: <Send className="h-4 w-4" />,
         onSelect: handleSendTest,
+      },
+      {
+        id: "act-update",
+        group: "快捷操作",
+        label: "检查软件新版本（jygyt_web 更新平台）",
+        icon: <Download className="h-4 w-4" />,
+        onSelect: () => {
+          setPage("system");
+          handleCheckUpdate();
+        },
       },
       {
         id: "act-theme",
@@ -338,6 +394,9 @@ export default function App() {
           id: "system",
           label: "系统与全局钩子",
           icon: <Sliders className="h-4 w-4" />,
+          dot:
+            updateState?.status === "available" ||
+            updateState?.status === "ready",
         },
       ],
     },
@@ -393,7 +452,7 @@ export default function App() {
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-semibold leading-tight">Feishu Sync</div>
               <div className="truncate text-[11px] text-muted-foreground">
-                Antigravity 桌面端 v0.4
+                Antigravity 桌面端 v{state?.app_version || "1.0.0"}
               </div>
             </div>
           )}
@@ -566,6 +625,48 @@ export default function App() {
             {/* ================= PAGE 1: OVERVIEW ================= */}
             {page === "overview" && state && (
               <>
+                {(updateState?.status === "available" || updateState?.status === "ready") &&
+                  updateState.release && (
+                    <Card
+                      className={
+                        updateState.release.forceUpdate
+                          ? "border-destructive/50 bg-destructive/5"
+                          : "border-primary/40 bg-primary/5"
+                      }
+                    >
+                      <CardContent className="flex flex-wrap items-center justify-between gap-4 p-4">
+                        <div className="flex items-start gap-3">
+                          <Download className="mt-0.5 h-5 w-5 text-primary" />
+                          <div>
+                            <div className="flex items-center gap-2 text-sm font-semibold">
+                              <span>
+                                发现新版本 v{updateState.release.latestVersion}
+                              </span>
+                              {updateState.release.forceUpdate && (
+                                <Badge variant="destructive">强制更新</Badge>
+                              )}
+                              <Badge variant="outline">{updateState.release.channel}</Badge>
+                            </div>
+                            <p className="mt-0.5 text-xs text-muted-foreground">
+                              {updateState.message}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {updateState.status === "ready" ? (
+                            <Button size="sm" onClick={handleInstallUpdate}>
+                              立即安装并重启
+                            </Button>
+                          ) : (
+                            <Button size="sm" onClick={() => setPage("system")}>
+                              查看更新详情 →
+                            </Button>
+                          )}
+                        </div>
+                      </CardContent>
+                    </Card>
+                  )}
+
                 {!state.config.feishu_app_id && (
                   <Card className="border-amber-500/40 bg-amber-500/5">
                     <CardContent className="flex flex-wrap items-center justify-between gap-4 p-4">
@@ -1312,6 +1413,183 @@ export default function App() {
                       <PlugZap className="h-3.5 w-3.5" />
                       一键安装 / 修复 Antigravity 全局钩子插件
                     </Button>
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <CardTitle className="text-sm">
+                          软件版本与在线自动更新（jygyt_web 更新平台）
+                        </CardTitle>
+                        <CardDescription>
+                          支持 ETag 省流检查、Range 断点续传、防降级重定向与强制 SHA-256 校验（支持 .zip 静默自替换与 .exe/.msi 安装器）
+                        </CardDescription>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Badge variant="outline" className="font-mono">
+                          v{state.app_version || "1.0.0"} (build {state.app_version_code || 10000})
+                        </Badge>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={
+                            checkingUpdate ||
+                            updateState?.status === "downloading" ||
+                            updateState?.status === "verifying"
+                          }
+                          onClick={handleCheckUpdate}
+                        >
+                          {checkingUpdate ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          检查更新
+                        </Button>
+                      </div>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                      <div className="space-y-1.5 sm:col-span-2">
+                        <label className="text-xs font-medium">更新平台地址（jygyt_web 域名）</label>
+                        <Input
+                          value={formCfg.update_base_url}
+                          onChange={(e) => {
+                            setFormCfg({ ...formCfg, update_base_url: e.target.value.trim() });
+                            setFormDirty(true);
+                          }}
+                          placeholder="https://your-jygyt-domain.example.com"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium">软件标识（slug）</label>
+                        <Input
+                          value={formCfg.update_app_slug}
+                          onChange={(e) => {
+                            setFormCfg({ ...formCfg, update_app_slug: e.target.value.trim() });
+                            setFormDirty(true);
+                          }}
+                          placeholder="feishu-sync-admin"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-4 border-t pt-3">
+                      <div className="flex flex-wrap items-center gap-4">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-medium">更新通道：</span>
+                          <select
+                            aria-label="更新通道"
+                            value={formCfg.update_channel || "stable"}
+                            onChange={(e) => {
+                              setFormCfg({ ...formCfg, update_channel: e.target.value });
+                              setFormDirty(true);
+                            }}
+                            className="flex h-8 rounded-md border border-input bg-background px-2.5 text-xs shadow-xs"
+                          >
+                            <option value="stable">Stable（正式版）</option>
+                            <option value="beta">Beta（内测通道）</option>
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            aria-label="启动时自动检查更新"
+                            checked={formCfg.auto_check_update}
+                            onCheckedChange={(v) => {
+                              setFormCfg({ ...formCfg, auto_check_update: v });
+                              setFormDirty(true);
+                            }}
+                          />
+                          <span className="text-xs text-muted-foreground">启动时自动检查更新</span>
+                        </div>
+                      </div>
+
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={saving}
+                        onClick={() => handleSaveConfig()}
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        保存更新设置
+                      </Button>
+                    </div>
+
+                    {updateState && updateState.status !== "idle" && (
+                      <div className="space-y-3 rounded-lg border bg-muted/30 p-3.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-medium">
+                            <span>{updateState.message}</span>
+                            {updateState.release?.forceUpdate && (
+                              <Badge variant="destructive">强制更新</Badge>
+                            )}
+                          </div>
+                          {updateState.release?.latestVersion && (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              目标版本 v{updateState.release.latestVersion} (build{" "}
+                              {updateState.release.versionCode})
+                            </span>
+                          )}
+                        </div>
+
+                        {updateState.release?.changelog && (
+                          <div className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded border bg-background/70 p-2.5 text-[11px] leading-relaxed text-muted-foreground">
+                            {updateState.release.changelog}
+                          </div>
+                        )}
+
+                        {updateState.release?.sha256 && (
+                          <div className="truncate font-mono text-[10px] text-muted-foreground">
+                            SHA-256: {updateState.release.sha256}
+                          </div>
+                        )}
+
+                        {(updateState.status === "downloading" ||
+                          updateState.status === "verifying") && (
+                          <div className="space-y-1.5">
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                              <div
+                                className="h-full bg-primary transition-all duration-200"
+                                style={{ width: `${Math.min(100, Math.max(4, updateState.percent))}%` }}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                              <span>{updateState.percent.toFixed(1)}%</span>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => bridgeApi.cancelUpdateDownload()}
+                              >
+                                取消下载
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {(updateState.status === "available" || updateState.status === "error") &&
+                            updateState.release?.hasUpdate && (
+                              <Button size="sm" onClick={handleDownloadUpdate}>
+                                <Download className="h-3.5 w-3.5" />
+                                下载并校验更新包
+                              </Button>
+                            )}
+                          {updateState.status === "ready" && (
+                            <Button size="sm" onClick={handleInstallUpdate}>
+                              <Play className="h-3.5 w-3.5" />
+                              立即安装并重启
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </CardContent>
                 </Card>
               </div>

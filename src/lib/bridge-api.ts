@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfigDto, DashboardState, WorkMode } from "./types";
+import type { AppConfigDto, DashboardState, UpdateStateSnapshot, WorkMode } from "./types";
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -24,6 +24,40 @@ export const bridgeApi = {
       return invoke<DashboardState>("get_dashboard_state");
     }
     return httpFallback<DashboardState>("/api/dashboard");
+  },
+
+  async getUpdateState(): Promise<UpdateStateSnapshot | null> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateStateSnapshot>("get_update_state");
+    }
+    return null;
+  },
+
+  async checkForUpdates(): Promise<UpdateStateSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateStateSnapshot>("check_for_updates");
+    }
+    throw new Error("请在桌面客户端窗口内使用自动更新功能");
+  },
+
+  async downloadUpdate(): Promise<UpdateStateSnapshot> {
+    if (isTauriRuntime()) {
+      return invoke<UpdateStateSnapshot>("download_update");
+    }
+    throw new Error("请在桌面客户端窗口内下载更新");
+  },
+
+  async cancelUpdateDownload(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("cancel_update_download");
+    }
+  },
+
+  async installDownloadedUpdate(): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("install_downloaded_update");
+    }
+    throw new Error("请在桌面客户端窗口内安装更新");
   },
 
   async setWorkMode(mode: WorkMode): Promise<void> {

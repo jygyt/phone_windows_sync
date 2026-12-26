@@ -17,8 +17,11 @@ use crate::cards::{
     build_alert_card, build_ask_question_card, build_command_guard_card, build_resolved_card,
     build_stop_card, build_welcome_card,
 };
-use crate::config::{AppConfigDto, PersistedStore, WorkMode};
+use crate::config::{
+    append_rotating_log, cleanup_old_files, AppConfigDto, PersistedStore, WorkMode,
+};
 use crate::transcript::{extract_turn_context, TurnContext};
+use crate::updater::{current_app_version, current_version_code};
 
 #[async_trait::async_trait]
 pub trait Notifier: Send + Sync {
@@ -81,6 +84,8 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardState {
+    pub app_version: String,
+    pub app_version_code: i32,
     pub mode: WorkMode,
     pub ws_state: String,
     pub ws_message: String,
@@ -193,6 +198,43 @@ fn now_hms() -> String {
 
 fn sessions_store_path(store_path: &Path) -> PathBuf {
     store_path.with_file_name("sessions.json")
+}
+
+fn history_store_path(store_path: &Path) -> PathBuf {
+    store_path.with_file_name("history.json")
+}
+
+fn app_log_file_path(store_path: &Path) -> PathBuf {
+    store_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("logs")
+        .join("app.log")
+}
+
+fn load_persisted_history(path: &Path) -> VecDeque<HistoryRecord> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return VecDeque::with_capacity(80);
+    };
+    let Ok(mut list) = serde_json::from_str::<Vec<HistoryRecord>>(&raw) else {
+        return VecDeque::with_capacity(80);
+    };
+    list.truncate(80);
+    VecDeque::from(list)
+}
+
+fn save_persisted_history(path: &Path, history: &VecDeque<HistoryRecord>) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let list: Vec<HistoryRecord> = history.iter().take(80).cloned().collect();
+    if let Ok(json_str) = serde_json::to_string_pretty(&list) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json_str).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
 }
 
 fn images_store_dir(store_path: &Path) -> PathBuf {
@@ -420,6 +462,8 @@ fn build_continuation_prompt(session: Option<&SessionRecord>, instruction: &str)
 pub struct BridgeCoordinator {
     store_path: PathBuf,
     sessions_path: PathBuf,
+    history_path: PathBuf,
+    log_path: PathBuf,
     notifier: Arc<dyn Notifier>,
     launcher: Arc<dyn ConversationLauncher>,
     inner: Mutex<InnerState>,
@@ -436,9 +480,19 @@ impl BridgeCoordinator {
         launcher: Arc<dyn ConversationLauncher>,
     ) -> Self {
         let sessions_path = sessions_store_path(&store_path);
+        let history_path = history_store_path(&store_path);
+        let log_path = app_log_file_path(&store_path);
         let store = PersistedStore::load(&store_path);
         let persisted_sessions = load_persisted_sessions(&sessions_path);
+        let persisted_history = load_persisted_history(&history_path);
         let last_context = persisted_sessions.front().map(|s| s.turn_context.clone());
+
+        // Automatically clean up downloaded mobile screenshots older than 14 days
+        let cleaned_imgs = cleanup_old_files(
+            &images_store_dir(&store_path),
+            Duration::from_secs(14 * 24 * 3600),
+        );
+
         let ws_msg = if store.config.feishu_app_id.is_empty() {
             "请在「飞书机器人配置」填入 App ID 与 App Secret".to_string()
         } else {
@@ -456,14 +510,25 @@ impl BridgeCoordinator {
             queued_instructions: Vec::new(),
             cancel_targets: Vec::new(),
             last_context,
-            history: VecDeque::with_capacity(80),
+            history: persisted_history,
             logs: VecDeque::with_capacity(250),
             next_log_id: 1,
         };
-        Self::push_log_locked(&mut inner, "INFO", "system", "本地同步协调器已初始化");
+        Self::push_log_locked_with_file(&mut inner, &log_path, "INFO", "system", "本地同步协调器已初始化");
+        if cleaned_imgs > 0 {
+            Self::push_log_locked_with_file(
+                &mut inner,
+                &log_path,
+                "INFO",
+                "system",
+                format!("启动清理了 {} 张超过 14 天的历史手机截图", cleaned_imgs),
+            );
+        }
         Self {
             store_path,
             sessions_path,
+            history_path,
+            log_path,
             notifier,
             launcher,
             inner: Mutex::new(inner),
@@ -474,13 +539,29 @@ impl BridgeCoordinator {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn push_log_locked(inner: &mut InnerState, level: &str, category: &str, msg: impl Into<String>) {
+    fn push_log_locked_with_file(
+        inner: &mut InnerState,
+        log_path: &Path,
+        level: &str,
+        category: &str,
+        msg: impl Into<String>,
+    ) {
+        let message = msg.into();
+        let ts = now_hms();
+        let file_line = format!(
+            "{} [{}][{}] {}",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            level,
+            category,
+            message
+        );
+        append_rotating_log(log_path, &file_line, 2 * 1024 * 1024);
         let entry = LogEntry {
             id: inner.next_log_id,
-            timestamp: now_hms(),
+            timestamp: ts,
             level: level.to_string(),
             category: category.to_string(),
-            message: msg.into(),
+            message,
         };
         inner.next_log_id += 1;
         inner.logs.push_front(entry);
@@ -489,7 +570,12 @@ impl BridgeCoordinator {
         }
     }
 
+    fn push_log_locked(&self, inner: &mut InnerState, level: &str, category: &str, msg: impl Into<String>) {
+        Self::push_log_locked_with_file(inner, &self.log_path, level, category, msg);
+    }
+
     fn push_history_locked(
+        &self,
         inner: &mut InnerState,
         workspace: &str,
         event_kind: &str,
@@ -507,6 +593,7 @@ impl BridgeCoordinator {
         while inner.history.len() > 80 {
             inner.history.pop_back();
         }
+        save_persisted_history(&self.history_path, &inner.history);
     }
 
     fn record_session_locked(&self, inner: &mut InnerState, rec: SessionRecord) {
@@ -706,14 +793,14 @@ impl BridgeCoordinator {
             }
         };
         let _ = guard.store.save(&self.store_path);
-        Self::push_history_locked(
+        self.push_history_locked(
             guard,
             &slot.workspace_name,
             &slot.kind,
             outcome_label,
             instruction,
         );
-        Self::push_log_locked(
+        self.push_log_locked(
             guard,
             "INFO",
             log_source,
@@ -835,7 +922,7 @@ impl BridgeCoordinator {
                             guard.store.bound_open_id = open_id.to_string();
                             guard.store.bound_chat_id = chat_id.to_string();
                             let _ = guard.store.save(&self.store_path);
-                            Self::push_log_locked(
+                            self.push_log_locked(
                                 &mut guard,
                                 "INFO",
                                 "feishu",
@@ -862,7 +949,7 @@ impl BridgeCoordinator {
             guard.store.bound_open_id = open_id.to_string();
             guard.store.bound_chat_id = chat_id.to_string();
             let _ = guard.store.save(&self.store_path);
-            Self::push_log_locked(
+            self.push_log_locked(
                 &mut guard,
                 "INFO",
                 "feishu",
@@ -894,7 +981,7 @@ impl BridgeCoordinator {
 
     pub fn log(&self, level: &str, category: &str, msg: impl Into<String>) {
         let mut guard = self.lock_inner();
-        Self::push_log_locked(&mut guard, level, category, msg);
+        self.push_log_locked(&mut guard, level, category, msg);
     }
 
     pub fn clear_logs(&self) {
@@ -920,7 +1007,7 @@ impl BridgeCoordinator {
         let has_addr = !ls.address.trim().is_empty() && !ls.csrf_token.trim().is_empty();
         if has_addr {
             guard.ls_endpoint = Some(ls);
-            Self::push_log_locked(
+            self.push_log_locked(
                 &mut guard,
                 "INFO",
                 "system",
@@ -962,6 +1049,12 @@ impl BridgeCoordinator {
         if next.continuation_model.trim().is_empty() {
             next.continuation_model = "pro".to_string();
         }
+        if next.update_app_slug.trim().is_empty() {
+            next.update_app_slug = "feishu-sync-admin".to_string();
+        }
+        if !matches!(next.update_channel.as_str(), "stable" | "beta") {
+            next.update_channel = "stable".to_string();
+        }
         let mut guard = self.lock_inner();
         if next.feishu_app_secret.trim().is_empty()
             && !guard.store.config.feishu_app_secret.trim().is_empty()
@@ -970,7 +1063,7 @@ impl BridgeCoordinator {
         }
         guard.store.config = next;
         guard.store.save(&self.store_path)?;
-        Self::push_log_locked(&mut guard, "INFO", "system", "配置已更新并保存");
+        self.push_log_locked(&mut guard, "INFO", "system", "配置已更新并保存");
         Ok(())
     }
 
@@ -978,7 +1071,7 @@ impl BridgeCoordinator {
         let mut guard = self.lock_inner();
         guard.store.mode = mode;
         let _ = guard.store.save(&self.store_path);
-        Self::push_log_locked(
+        self.push_log_locked(
             &mut guard,
             "INFO",
             "system",
@@ -1006,14 +1099,14 @@ impl BridgeCoordinator {
         );
         if let Some(i) = idx {
             let slot = guard.pending_slots.remove(i);
-            Self::push_history_locked(
+            self.push_history_locked(
                 &mut guard,
                 &slot.workspace_name,
                 &slot.kind,
                 "释放回电脑",
                 "手动释放挂起等待",
             );
-            Self::push_log_locked(
+            self.push_log_locked(
                 &mut guard,
                 "INFO",
                 "hook",
@@ -1065,7 +1158,7 @@ impl BridgeCoordinator {
         guard.store.bound_open_id.clear();
         guard.store.bound_chat_id.clear();
         let _ = guard.store.save(&self.store_path);
-        Self::push_log_locked(&mut guard, "WARN", "feishu", "已解除飞书手机账号绑定");
+        self.push_log_locked(&mut guard, "WARN", "feishu", "已解除飞书手机账号绑定");
     }
 
     pub fn snapshot(&self) -> StatusSnapshot {
@@ -1097,6 +1190,8 @@ impl BridgeCoordinator {
             .first()
             .map(|q| q.instruction.clone());
         DashboardState {
+            app_version: current_app_version().to_string(),
+            app_version_code: current_version_code(),
             mode: guard.store.mode,
             ws_state: guard.ws_state.clone(),
             ws_message: guard.ws_message.clone(),
@@ -1163,14 +1258,14 @@ impl BridgeCoordinator {
                 let mut guard = self.lock_inner();
                 let hit = Self::take_cancel_for_workspace_locked(&mut guard, &workspace);
                 if hit {
-                    Self::push_history_locked(
+                    self.push_history_locked(
                         &mut guard,
                         &workspace,
                         "PreInvocation",
                         "远程刹停",
                         "手机 /cancel 中止执行",
                     );
-                    Self::push_log_locked(
+                    self.push_log_locked(
                         &mut guard,
                         "WARN",
                         "hook",
@@ -1259,7 +1354,7 @@ impl BridgeCoordinator {
                 let mut guard = self.lock_inner();
                 let hit = Self::take_cancel_for_workspace_locked(&mut guard, &workspace);
                 if hit {
-                    Self::push_history_locked(
+                    self.push_history_locked(
                         &mut guard,
                         &workspace,
                         "PreToolUse",
@@ -1436,8 +1531,8 @@ impl BridgeCoordinator {
                 if let Some(q) = Self::take_queued_for_workspace_locked(&mut guard, &workspace) {
                     guard.store.total_synced += 1;
                     let _ = guard.store.save(&self.store_path);
-                    Self::push_history_locked(&mut guard, &workspace, "Stop", "排队自动继续", &q);
-                    Self::push_log_locked(
+                    self.push_history_locked(&mut guard, &workspace, "Stop", "排队自动继续", &q);
+                    self.push_log_locked(
                         &mut guard,
                         "INFO",
                         "hook",
@@ -1524,14 +1619,14 @@ impl BridgeCoordinator {
                     }
                     save_persisted_sessions(&self.sessions_path, &guard.recent_sessions);
                 }
-                Self::push_history_locked(
+                self.push_history_locked(
                     &mut guard,
                     &workspace,
                     "Stop",
                     "仅通知",
                     &ctx.latest_response,
                 );
-                Self::push_log_locked(
+                self.push_log_locked(
                     &mut guard,
                     "INFO",
                     "feishu",
@@ -1572,7 +1667,7 @@ impl BridgeCoordinator {
                     tx,
                 },
             );
-            Self::push_log_locked(
+            self.push_log_locked(
                 &mut guard,
                 "INFO",
                 "hook",
@@ -1652,7 +1747,7 @@ impl BridgeCoordinator {
                     guard.pending_slots.retain(|p| p.request_id != req_id);
                     let was_present = guard.pending_slots.len() < before;
                     if was_present {
-                        Self::push_history_locked(
+                        self.push_history_locked(
                             &mut guard,
                             &workspace,
                             "Stop",
@@ -1729,7 +1824,7 @@ impl BridgeCoordinator {
                         tx,
                     },
                 );
-                Self::push_log_locked(
+                self.push_log_locked(
                     &mut guard,
                     "INFO",
                     "hook",
@@ -1873,7 +1968,7 @@ impl BridgeCoordinator {
                     target_ws_name.clone(),
                     instruction.to_string(),
                 );
-                Self::push_log_locked(
+                self.push_log_locked(
                     &mut guard,
                     "WARN",
                     "feishu",
@@ -1983,14 +2078,14 @@ impl BridgeCoordinator {
                             },
                         );
                     }
-                    Self::push_history_locked(
+                    self.push_history_locked(
                         &mut guard,
                         &ws_name,
                         "Continue",
                         "新建会话继续",
                         instruction,
                     );
-                    Self::push_log_locked(
+                    self.push_log_locked(
                         &mut guard,
                         "INFO",
                         "feishu",
@@ -2023,7 +2118,7 @@ impl BridgeCoordinator {
                         ws_name.clone(),
                         instruction.to_string(),
                     );
-                    Self::push_log_locked(
+                    self.push_log_locked(
                         &mut guard,
                         "ERROR",
                         "feishu",
@@ -2223,7 +2318,7 @@ impl BridgeCoordinator {
         {
             let mut guard = self.lock_inner();
             Self::set_queued_instruction_locked(&mut guard, latest_ws.clone(), effective.clone());
-            Self::push_log_locked(
+            self.push_log_locked(
                 &mut guard,
                 "INFO",
                 "feishu",
@@ -2435,6 +2530,24 @@ impl BridgeCoordinator {
         self.log("INFO", "feishu", format!("收到手机飞书消息：{}", cleaned));
         let lower = cleaned.to_lowercase();
 
+        if matches!(lower.as_str(), "/version" | "版本") {
+            let cfg = self.get_config();
+            let _ = self
+                .notifier
+                .send_text(
+                    chat_id,
+                    &format!(
+                        "ℹ️ Feishu Sync Admin `v{}` (build `{}`)\n更新通道：`{}` · 应用标识：`{}`",
+                        current_app_version(),
+                        current_version_code(),
+                        cfg.update_channel,
+                        cfg.update_app_slug
+                    ),
+                )
+                .await;
+            return;
+        }
+
         if matches!(lower.as_str(), "/help" | "帮助" | "/status" | "状态") {
             let card = {
                 let guard = self.lock_inner();
@@ -2582,7 +2695,7 @@ impl BridgeCoordinator {
                 {
                     guard.cancel_targets.push(target_key.clone());
                 }
-                Self::push_log_locked(
+                self.push_log_locked(
                     &mut guard,
                     "WARN",
                     "feishu",
@@ -2778,7 +2891,7 @@ impl BridgeCoordinator {
                     };
 
                     Self::set_queued_instruction_locked(&mut guard, ws_name.clone(), instr.clone());
-                    Self::push_log_locked(
+                    self.push_log_locked(
                         &mut guard,
                         "INFO",
                         "feishu",
@@ -3147,14 +3260,14 @@ impl BridgeCoordinator {
                 let slot = guard.pending_slots.remove(idx);
                 guard.store.total_synced += 1;
                 let _ = guard.store.save(&self.store_path);
-                Self::push_history_locked(
+                self.push_history_locked(
                     &mut guard,
                     &slot.workspace_name,
                     "Stop",
                     "卡片批准继续",
                     "点击批准并继续执行下一步",
                 );
-                Self::push_log_locked(
+                self.push_log_locked(
                     &mut guard,
                     "INFO",
                     "feishu",
@@ -3180,7 +3293,7 @@ impl BridgeCoordinator {
             }
             "stop_turn" => {
                 let slot = guard.pending_slots.remove(idx);
-                Self::push_history_locked(
+                self.push_history_locked(
                     &mut guard,
                     &slot.workspace_name,
                     &slot.kind,
@@ -3233,7 +3346,7 @@ impl BridgeCoordinator {
                 let slot = guard.pending_slots.remove(idx);
                 guard.store.total_questions += 1;
                 let _ = guard.store.save(&self.store_path);
-                Self::push_history_locked(
+                self.push_history_locked(
                     &mut guard,
                     &slot.workspace_name,
                     "ask_question",
@@ -3257,7 +3370,7 @@ impl BridgeCoordinator {
             }
             "approve_cmd" => {
                 let slot = guard.pending_slots.remove(idx);
-                Self::push_history_locked(
+                self.push_history_locked(
                     &mut guard,
                     &slot.workspace_name,
                     "run_command",
@@ -3281,7 +3394,7 @@ impl BridgeCoordinator {
             }
             "deny_cmd" => {
                 let slot = guard.pending_slots.remove(idx);
-                Self::push_history_locked(
+                self.push_history_locked(
                     &mut guard,
                     &slot.workspace_name,
                     "run_command",

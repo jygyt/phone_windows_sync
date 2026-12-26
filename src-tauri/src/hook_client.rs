@@ -11,6 +11,16 @@ pub fn run_hook_over_tcp(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> String {
+    run_hook_over_tcp_with_token(url, raw_input, connect_timeout, read_timeout, None)
+}
+
+pub fn run_hook_over_tcp_with_token(
+    url: &str,
+    raw_input: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    bridge_token: Option<&str>,
+) -> String {
     if raw_input.trim().is_empty() {
         return "{}".to_string();
     }
@@ -39,10 +49,16 @@ pub fn run_hook_over_tcp(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let body_bytes = raw_input.as_bytes();
+    let token_hdr = bridge_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("X-Bridge-Token: {}\r\n", t))
+        .unwrap_or_default();
     let req_header = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         path,
         host_port,
+        token_hdr,
         body_bytes.len()
     );
 
@@ -76,6 +92,34 @@ pub fn run_hook_over_tcp(
         }
     }
     "{}".to_string()
+}
+
+/// Probes `GET http://127.0.0.1:<port>/health` to identify whether the port is owned by
+/// an existing Feishu Sync Admin instance (`"feishu-sync-admin"`) or a third-party app.
+pub fn probe_health_app(port: u16, timeout: Duration) -> Option<String> {
+    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.flush();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let idx = text.find("\r\n\r\n")?;
+    let body = text[idx + 4..].trim();
+    let (fb, lb) = (body.find('{')?, body.rfind('}')?);
+    if fb > lb {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&body[fb..=lb]).ok()?;
+    val.get("app")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 /// Attaches documented Antigravity environment metadata (`_agyEnv`) to the hook JSON payload
@@ -135,4 +179,14 @@ pub fn resolve_default_hook_url() -> String {
         .and_then(|v| v.get("config")?.get("bridge_port")?.as_u64())
         .unwrap_or(18765);
     format!("http://127.0.0.1:{}/api/hook", port)
+}
+
+pub fn resolve_default_bridge_token() -> Option<String> {
+    if let Ok(explicit) = std::env::var("PHONE_SYNC_BRIDGE_TOKEN") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    crate::config::read_bridge_token(&crate::config::default_store_path())
 }

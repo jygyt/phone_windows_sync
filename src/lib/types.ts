@@ -44,9 +44,15 @@ export interface AppConfigDto {
   close_to_tray: boolean;
   command_guard: boolean;
   continuation_model: string;
+  update_base_url: string;
+  update_app_slug: string;
+  update_channel: "stable" | "beta" | string;
+  auto_check_update: boolean;
 }
 
 export interface DashboardState {
+  app_version: string;
+  app_version_code: number;
   mode: WorkMode;
   ws_state: WsConnectionState;
   ws_message: string;
@@ -66,4 +72,46 @@ export interface DashboardState {
   config: AppConfigDto;
   history: HistoryRecord[];
   logs: LogEntry[];
+}
+
+export interface CheckUpdateData {
+  hasUpdate: boolean;
+  forceUpdate: boolean;
+  channel: string;
+  latestVersion: string | null;
+  versionCode: number | null;
+  minSupportedCode: number | null;
+  platform: string | null;
+  arch: string | null;
+  releaseId: number | null;
+  fileName: string | null;
+  fileSize: number | null;
+  sha256: string | null;
+  changelog: string | null;
+  downloadPath: string | null;
+  publishedAt: string | null;
+}
+
+export type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "installing"
+  | "error";
+
+export interface UpdateStateSnapshot {
+  status: UpdateStatus;
+  current_version: string;
+  current_version_code: number;
+  current_arch: string;
+  message: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  downloaded_path: string | null;
+  release: CheckUpdateData | null;
 }

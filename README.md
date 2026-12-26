@@ -54,7 +54,34 @@
 
 ---
 
-## 四、本地二次开发与重新编译
+## 四、正式发版与接入 `jygyt_web` 自动更新平台
+
+本客户端已完整接入 `jygyt_web` 通用 App 自动更新协议（支持 `ETag`/`304` 省流、`Range` 断点续传、防 `https → http` 降级重定向、强制 `SHA-256` 校验，以及 `.zip` 便携静默替换与 `.exe`/`.msi` 安装器双形态升级）：
+
+1. **在 `jygyt_web` 后台创建软件**：
+   - 登录 `jygyt_web` 管理后台 →「软件发布管理」→ 新建软件，设置 `slug` 为 `feishu-sync-admin`（可自定义）。
+   - 前往「系统设置 → 安全与会话 → 发布令牌」，创建绑定该软件的发布令牌（`jyg_pub_...`）。
+2. **配置本地发版文件 `.env.publish`**（已加入 `.gitignore`，切勿提交）：
+   ```powershell
+   Copy-Item .env.publish.example .env.publish
+   # 填入 FEISHU_SYNC_UPDATE_BASE_URL / FEISHU_SYNC_UPDATE_APP_SLUG / FEISHU_SYNC_PUBLISH_TOKEN
+   ```
+3. **一键构建、打包与发布**：
+   ```powershell
+   # 仅构建并打出绿色 .zip 包（含 FeishuSyncAdmin.exe + agy-feishu-hook.exe）
+   .\build-windows.ps1 -PackageFormat zip
+
+   # 构建并推送到 jygyt_web beta 通道（验证无误后在后台一键晋升 stable）
+   .\build-windows.ps1 -PackageFormat zip -Publish -Channel beta -Changelog "v1.0.0 正式版发布"
+
+   # 同时构建绿色 .zip 与 Tauri NSIS Windows 安装器（.exe）
+   .\build-windows.ps1 -PackageFormat both -Publish -Channel beta
+   ```
+4. **客户端内自动更新**：
+   - 启动 5 秒后及每 6 小时自动静默检查更新，也可在左侧 **「系统与全局钩子」→「软件版本与在线自动更新」** 或按 `Ctrl+K` 搜索「检查软件新版本」手动检查、切换 `stable`/`beta` 通道、查看更新日志并一键校验安装重启。
+   - **安全基线**：`App Secret` 在 Windows 磁盘上自动经 **Windows DPAPI** 加密存储；本地 `127.0.0.1:18765` 接口启用 `X-Bridge-Token` 鉴权（令牌存于 `~/.gemini/feishu_remote_sync/bridge.token`）与严格本地 CORS；运行日志自动轮转保存至 `~/.gemini/feishu_remote_sync/logs/app.log`，旧手机截图 14 天自动清理。
+
+## 五、本地二次开发与手动编译
 
 > 若本机全局默认 Node 为旧版（如 v14），构建前端时局部指定 `nvm` 中的 Node 22 即可，无需改动全局默认版本：
 

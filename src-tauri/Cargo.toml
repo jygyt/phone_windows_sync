@@ -1,6 +1,6 @@
 [package]
 name = "feishu-sync-client"
-version = "0.2.0"
+version = "1.0.0"
 description = "Antigravity Windows <-> Android Feishu Bidirectional Sync Client (Rust + React Shadcn Admin)"
 edition = "2021"
 default-run = "feishu-sync-client"
@@ -28,12 +28,14 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 prost = "0.13"
 base64 = "0.22"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 axum = "0.7"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -42,7 +44,12 @@ async-trait = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
-windows-sys = { version = "0.59", features = ["Win32_System_Power"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Power",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile = "3"

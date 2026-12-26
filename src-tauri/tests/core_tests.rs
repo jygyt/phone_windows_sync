@@ -1563,6 +1563,451 @@ async fn feishu_http_notifier_refreshes_expired_token_and_retries_once() {
 }
 
 #[test]
+fn dpapi_protects_app_secret_on_disk_and_loads_legacy_plaintext() {
+    use feishu_sync_core::config::PersistedStore;
+
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+
+    let mut store = PersistedStore::default();
+    store.config.feishu_app_id = "cli_prod_1".to_string();
+    store.config.feishu_app_secret = "secret_super_sensitive_999".to_string();
+    store.save(&cfg_path).unwrap();
+
+    let raw_on_disk = fs::read_to_string(&cfg_path).unwrap();
+    #[cfg(windows)]
+    {
+        assert!(
+            !raw_on_disk.contains("secret_super_sensitive_999"),
+            "app secret must NOT be stored as plaintext on Windows disk"
+        );
+        assert!(raw_on_disk.contains("dpapi:"));
+    }
+
+    let loaded = PersistedStore::load(&cfg_path);
+    assert_eq!(loaded.config.feishu_app_secret, "secret_super_sensitive_999");
+
+    // Legacy plaintext config still loads smoothly
+    let legacy_path = dir.path().join("legacy_config.json");
+    fs::write(
+        &legacy_path,
+        json!({
+            "mode": "remote",
+            "config": {
+                "feishu_app_id": "cli_old",
+                "feishu_app_secret": "legacy_plain_sec",
+                "feishu_domain": "https://open.feishu.cn",
+                "pairing_code": "",
+                "wait_timeout_sec": 1800,
+                "bridge_port": 18765,
+                "prevent_sleep": true,
+                "auto_start": false,
+                "close_to_tray": true,
+                "command_guard": false
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let loaded_legacy = PersistedStore::load(&legacy_path);
+    assert_eq!(loaded_legacy.config.feishu_app_secret, "legacy_plain_sec");
+}
+
+#[tokio::test]
+async fn bridge_token_protects_local_http_endpoints_while_health_stays_readable() {
+    use feishu_sync_core::hook_client::run_hook_over_tcp_with_token;
+    use feishu_sync_core::http_server::spawn_local_http_server_with_token;
+
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier,
+    ));
+
+    let token = "tok_local_bridge_secret_12345".to_string();
+    let (addr, shutdown_tx) = spawn_local_http_server_with_token(
+        "127.0.0.1:0",
+        coord,
+        None,
+        None,
+        Some(token.clone()),
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // /health is readable without token and identifies our app
+    let h: Value = client
+        .get(format!("http://{}/health", addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(h["ok"], true);
+    assert_eq!(h["app"], "feishu-sync-admin");
+
+    // /api/dashboard and /api/control reject requests without X-Bridge-Token
+    let unauth_dash = client
+        .get(format!("http://{}/api/dashboard", addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_dash.status().as_u16(), 401);
+
+    let unauth_ctrl = client
+        .post(format!("http://{}/api/control", addr))
+        .json(&json!({"action": "clear_logs"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_ctrl.status().as_u16(), 401);
+
+    // Valid token succeeds
+    let auth_dash = client
+        .get(format!("http://{}/api/dashboard", addr))
+        .header("X-Bridge-Token", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_dash.status().as_u16(), 200);
+
+    // Hook TCP client passes X-Bridge-Token cleanly
+    let hook_out = tokio::task::spawn_blocking(move || {
+        run_hook_over_tcp_with_token(
+            &format!("http://{}/api/hook", addr),
+            "{\"hookEventName\":\"SessionStart\",\"workspacePaths\":[\"c:/work/demo\"]}",
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            Some(&token),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(hook_out.trim(), "{}");
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn history_persists_file_logs_write_and_old_images_cleanup() {
+    use feishu_sync_core::config::cleanup_old_files;
+
+    let dir = tempdir().unwrap();
+    let store_path = dir.path().join("config.json");
+
+    {
+        let notifier = Arc::new(MockNotifier::default());
+        let coord1 = Arc::new(BridgeCoordinator::new(store_path.clone(), notifier));
+        coord1
+            .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+            .await;
+        coord1.set_mode(WorkMode::NotifyOnly);
+        coord1
+            .handle_hook_event(json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv_hist",
+                "workspacePaths": ["c:/work/demo_ws"],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true,
+                "lastUserInput": "测试历史持久化"
+            }))
+            .await;
+    }
+
+    // File log must be created on disk
+    let log_file = dir.path().join("logs").join("app.log");
+    assert!(log_file.is_file(), "app.log must be written to disk");
+    let log_text = fs::read_to_string(&log_file).unwrap();
+    assert!(log_text.contains("本地同步协调器已初始化"));
+
+    // Restart coordinator and verify history persisted!
+    let notifier2 = Arc::new(MockNotifier::default());
+    let coord2 = Arc::new(BridgeCoordinator::new(store_path, notifier2));
+    let dash2 = coord2.dashboard_state(true, "".into(), "".into());
+    assert_eq!(dash2.history.len(), 1);
+    assert_eq!(dash2.history[0].workspace, "demo_ws");
+
+    // Cleanup helper removes files older than max_age (0s removes existing)
+    let img_dir = dir.path().join("images");
+    fs::create_dir_all(&img_dir).unwrap();
+    fs::write(img_dir.join("old.png"), b"PNG").unwrap();
+    let removed = cleanup_old_files(&img_dir, Duration::from_secs(0));
+    assert_eq!(removed, 1);
+    assert!(!img_dir.join("old.png").exists());
+}
+
+#[tokio::test]
+async fn jygyt_web_updater_check_etag_304_resumable_range_sha256_and_zip_extract() {
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use feishu_sync_core::updater::{
+        current_version_code, extract_zip_safely, parse_semver_version_code, validate_redirect_hop,
+        UpdateClient, UpdateConfig,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    assert_eq!(parse_semver_version_code("1.0.0"), 10000);
+    assert_eq!(parse_semver_version_code("v1.4.2"), 10402);
+    assert_eq!(current_version_code(), 10000);
+
+    // Redirect downgrade check: https -> http MUST be blocked!
+    assert!(validate_redirect_hop("https://update.example.com/a", "http://cdn.example.com/a", false).is_err());
+    assert!(validate_redirect_hop("https://update.example.com/a", "https://cdn.example.com/a", false).is_ok());
+
+    // Build a real in-memory valid zip archive containing FeishuSyncAdmin.exe + agy-feishu-hook.exe
+    let mut zip_bytes = Vec::new();
+    {
+        let cursor = std::io::Cursor::new(&mut zip_bytes);
+        let mut zw = zip::ZipWriter::new(cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("FeishuSyncAdmin.exe", opts).unwrap();
+        zw.write_all(&vec![b'A'; 4096]).unwrap();
+        zw.start_file("agy-feishu-hook.exe", opts).unwrap();
+        zw.write_all(&vec![b'B'; 2048]).unwrap();
+        zw.finish().unwrap();
+    }
+    let valid_sha256 = format!("{:x}", Sha256::digest(&zip_bytes));
+    let zip_data = Arc::new(zip_bytes);
+    let sha_clone = valid_sha256.clone();
+    let check_hits = Arc::new(AtomicUsize::new(0));
+    let range_hits = Arc::new(AtomicUsize::new(0));
+    let ch = check_hits.clone();
+    let rh = range_hits.clone();
+    let zdata = zip_data.clone();
+
+    let mock_jygyt = Router::new()
+        .route(
+            "/api/public/software/feishu-sync-admin/check-update",
+            get(move |headers: HeaderMap| {
+                let ch = ch.clone();
+                let sha = sha_clone.clone();
+                let total_len = zdata.len() as i64;
+                async move {
+                    ch.fetch_add(1, Ordering::SeqCst);
+                    let etag = "W/\"test-etag-v10100\"";
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(etag)
+                    {
+                        return Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .header(header::ETAG, etag)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    let payload = json!({
+                        "code": 0,
+                        "message": "ok",
+                        "data": {
+                            "hasUpdate": true,
+                            "forceUpdate": true,
+                            "channel": "stable",
+                            "latestVersion": "1.1.0",
+                            "versionCode": 10100,
+                            "minSupportedCode": 10050,
+                            "platform": "windows",
+                            "arch": "x64",
+                            "releaseId": 77,
+                            "fileName": "FeishuSyncAdmin-1.1.0-windows-x64.zip",
+                            "fileSize": total_len,
+                            "sha256": sha,
+                            "changelog": "修复若干问题\n提升速度",
+                            "downloadPath": "/api/public/downloads/77",
+                            "publishedAt": "2026-12-26T08:00:00Z"
+                        }
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ETAG, etag)
+                        .body(Body::from(payload.to_string()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/api/public/downloads/77",
+            get(move |headers: HeaderMap| {
+                let rh = rh.clone();
+                let z = zip_data.clone();
+                async move {
+                    let total = z.len();
+                    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(start_str) =
+                            range_val.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                        {
+                            if let Ok(start) = start_str.parse::<usize>() {
+                                if start < total {
+                                    rh.fetch_add(1, Ordering::SeqCst);
+                                    let slice = z[start..].to_vec();
+                                    let cr = format!("bytes {}-{}/{}", start, total - 1, total);
+                                    return Response::builder()
+                                        .status(StatusCode::PARTIAL_CONTENT)
+                                        .header(header::CONTENT_RANGE, HeaderValue::from_str(&cr).unwrap())
+                                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                                        .body(Body::from(slice))
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, total.to_string())
+                        .body(Body::from((*z).clone()))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_jygyt).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let client = UpdateClient::new(dir.path().to_path_buf());
+    let cfg = UpdateConfig {
+        base_url: format!("http://{}", addr),
+        slug: "feishu-sync-admin".to_string(),
+        channel: "stable".to_string(),
+        allow_http: true,
+    };
+
+    // 1. First check returns 200 OK & persists ETag cache
+    let info1 = client.check_update(&cfg, 10000, "x64").await.unwrap();
+    assert!(info1.has_update);
+    assert!(info1.force_update);
+    assert_eq!(info1.latest_version.as_deref(), Some("1.1.0"));
+    assert_eq!(info1.release_id, Some(77));
+
+    // 2. Second check sends If-None-Match and reuses cache on 304
+    let info2 = client.check_update(&cfg, 10000, "x64").await.unwrap();
+    assert_eq!(info2.latest_version.as_deref(), Some("1.1.0"));
+    assert_eq!(check_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Pre-seed partial .part file to verify Range 206 resumable download + SHA-256 verification
+    let updates_dir = dir.path().join("updates");
+    fs::create_dir_all(&updates_dir).unwrap();
+    let part_path = updates_dir.join("77_FeishuSyncAdmin-1.1.0-windows-x64.zip.part");
+    let raw_zip = {
+        let mut buf = Vec::new();
+        let cursor = std::io::Cursor::new(&mut buf);
+        let mut zw = zip::ZipWriter::new(cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("FeishuSyncAdmin.exe", opts).unwrap();
+        zw.write_all(&vec![b'A'; 4096]).unwrap();
+        zw.start_file("agy-feishu-hook.exe", opts).unwrap();
+        zw.write_all(&vec![b'B'; 2048]).unwrap();
+        zw.finish().unwrap();
+        buf
+    };
+    fs::write(&part_path, &raw_zip[..128]).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let downloaded_path = client
+        .download_and_verify(&cfg, &info1, cancel, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(range_hits.load(Ordering::SeqCst), 1, "must resume via HTTP Range 206");
+    assert!(downloaded_path.is_file());
+    assert!(!part_path.exists());
+
+    // 4. Safe zip extraction succeeds and preserves both binaries
+    let stage = dir.path().join("stage_ok");
+    extract_zip_safely(&downloaded_path, &stage).unwrap();
+    assert!(stage.join("FeishuSyncAdmin.exe").is_file());
+    assert!(stage.join("agy-feishu-hook.exe").is_file());
+
+    // 5. Tampered SHA-256 MUST fail and delete bad file
+    let mut bad_info = info1.clone();
+    bad_info.sha256 = Some("0".repeat(64));
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let err = client
+        .download_and_verify(&cfg, &bad_info, cancel2, |_, _| {})
+        .await;
+    assert!(err.is_err());
+}
+
+#[tokio::test]
+async fn feishu_http_notifier_retries_on_http_429_rate_limit() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use feishu_sync_core::feishu_api::{FeishuCredentials, FeishuHttpNotifier};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let sc = send_calls.clone();
+
+    let mock_feishu = Router::new()
+        .route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(|| async {
+                Json(json!({
+                    "code": 0,
+                    "tenant_access_token": "t_tok_429",
+                    "expire": 7200
+                }))
+            }),
+        )
+        .route(
+            "/open-apis/im/v1/messages",
+            post(move || {
+                let sc = sc.clone();
+                async move {
+                    let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("Retry-After", "0")],
+                            Json(json!({"code": 99991400, "msg": "rate limit"})),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"code": 0, "data": {"message_id": "om_429_ok"}})),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_feishu).await;
+    });
+
+    let notifier = FeishuHttpNotifier::new(FeishuCredentials {
+        app_id: "cli_429".to_string(),
+        app_secret: "sec_429".to_string(),
+        domain: format!("http://{}", addr),
+    });
+
+    let msg_id = notifier.send_text("oc_chat", "限流重试").await.unwrap();
+    assert_eq!(msg_id, "om_429_ok");
+    assert_eq!(send_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn tauri_context_uses_embedded_custom_protocol_not_dev_server() {
     let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
     assert!(

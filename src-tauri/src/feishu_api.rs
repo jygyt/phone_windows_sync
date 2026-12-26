@@ -27,6 +27,19 @@ fn is_token_invalid_code(code: i64) -> bool {
     matches!(code, 99991661 | 99991663 | 99991664 | 99991668 | 99991671)
 }
 
+fn is_rate_limit_code(code: i64) -> bool {
+    matches!(code, 99991400 | 99991403)
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|sec| sec.min(5) * 1000)
+        .unwrap_or(1000)
+}
+
 fn detect_image_ext(content_type: &str, bytes: &[u8]) -> &'static str {
     let ct = content_type.to_lowercase();
     if ct.contains("png") {
@@ -177,6 +190,13 @@ impl FeishuHttpNotifier {
                 self.invalidate_token();
                 continue;
             }
+            if status.as_u16() == 429 && attempt == 0 {
+                let wait_ms = parse_retry_after_ms(resp.headers());
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                continue;
+            }
             if status.is_server_error() && attempt == 0 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
@@ -191,6 +211,10 @@ impl FeishuHttpNotifier {
                 let msg = body.get("msg").and_then(|m| m.as_str()).unwrap_or("unknown");
                 if is_token_invalid_code(code) && attempt == 0 {
                     self.invalidate_token();
+                    continue;
+                }
+                if is_rate_limit_code(code) && attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
                     continue;
                 }
                 return Err(format!("飞书发消息失败 (code={}): {}", code, msg));
@@ -246,6 +270,13 @@ impl Notifier for FeishuHttpNotifier {
             let status = resp.status();
             if status.as_u16() == 401 && attempt == 0 {
                 self.invalidate_token();
+                continue;
+            }
+            if status.as_u16() == 429 && attempt == 0 {
+                let wait_ms = parse_retry_after_ms(resp.headers());
+                if wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
                 continue;
             }
             if !status.is_success() {

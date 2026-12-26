@@ -1,0 +1,80 @@
+name: Build and Release Windows Client
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "jygyt_web release channel (beta or stable)"
+        required: false
+        default: "beta"
+      publish_to_jygyt:
+        description: "Publish release artifact to jygyt_web update platform"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Generate changelog
+        shell: pwsh
+        run: |
+          $prevTag = git describe --tags --abbrev=0 "HEAD^" 2>$null
+          if ($prevTag) {
+            git log --pretty=format:"- %s" "$prevTag..HEAD" | Out-File -FilePath changelog.txt -Encoding utf8
+          } else {
+            git log -n 15 --pretty=format:"- %s" | Out-File -FilePath changelog.txt -Encoding utf8
+          }
+
+      - name: Build, test, package, and optionally publish to jygyt_web
+        shell: pwsh
+        env:
+          FEISHU_SYNC_UPDATE_BASE_URL: ${{ secrets.FEISHU_SYNC_UPDATE_BASE_URL }}
+          FEISHU_SYNC_UPDATE_APP_SLUG: ${{ secrets.FEISHU_SYNC_UPDATE_APP_SLUG || 'feishu-sync-admin' }}
+          FEISHU_SYNC_PUBLISH_URL: ${{ secrets.FEISHU_SYNC_PUBLISH_URL }}
+          FEISHU_SYNC_PUBLISH_TOKEN: ${{ secrets.FEISHU_SYNC_PUBLISH_TOKEN }}
+        run: |
+          $channel = if ("${{ inputs.channel }}") { "${{ inputs.channel }}" } else { "beta" }
+          $shouldPublish = (-not [string]::IsNullOrWhiteSpace($env:FEISHU_SYNC_PUBLISH_TOKEN)) -and ("${{ inputs.publish_to_jygyt }}" -ne "false")
+          $argsList = @('-PackageFormat', 'both', '-Channel', $channel, '-ChangelogFile', 'changelog.txt')
+          if ($shouldPublish) {
+            $argsList += '-Publish'
+          }
+          .\build-windows.ps1 @argsList
+
+      - name: Attach release packages to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: changelog.txt
+          files: |
+            release/FeishuSyncAdmin-*-windows-x64.zip
+            release/FeishuSyncAdmin-*-windows-x64-setup.exe

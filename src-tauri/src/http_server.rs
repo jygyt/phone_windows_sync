@@ -13,13 +13,14 @@ use tokio::sync::oneshot;
 use crate::agy_api::LsEndpoint;
 use crate::config::{AppConfigDto, WorkMode};
 use crate::coordinator::BridgeCoordinator;
-use crate::win_sys::{locate_sibling_hook_exe, install_global_plugin, plugin_status};
+use crate::win_sys::{install_global_plugin, locate_sibling_hook_exe, plugin_status};
 
 #[derive(Clone)]
 struct ServerCtx {
     coord: Arc<BridgeCoordinator>,
     on_show_window: Option<Arc<dyn Fn() + Send + Sync>>,
     on_config_saved: Option<Arc<dyn Fn(AppConfigDto) + Send + Sync>>,
+    bridge_token: Option<Arc<String>>,
 }
 
 pub async fn spawn_local_http_server(
@@ -27,7 +28,7 @@ pub async fn spawn_local_http_server(
     coord: Arc<BridgeCoordinator>,
     on_show_window: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(SocketAddr, oneshot::Sender<()>), String> {
-    spawn_local_http_server_with_callbacks(bind_addr, coord, on_show_window, None).await
+    spawn_local_http_server_with_token(bind_addr, coord, on_show_window, None, None).await
 }
 
 pub async fn spawn_local_http_server_with_callbacks(
@@ -36,19 +37,35 @@ pub async fn spawn_local_http_server_with_callbacks(
     on_show_window: Option<Arc<dyn Fn() + Send + Sync>>,
     on_config_saved: Option<Arc<dyn Fn(AppConfigDto) + Send + Sync>>,
 ) -> Result<(SocketAddr, oneshot::Sender<()>), String> {
+    spawn_local_http_server_with_token(bind_addr, coord, on_show_window, on_config_saved, None)
+        .await
+}
+
+pub async fn spawn_local_http_server_with_token(
+    bind_addr: &str,
+    coord: Arc<BridgeCoordinator>,
+    on_show_window: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_config_saved: Option<Arc<dyn Fn(AppConfigDto) + Send + Sync>>,
+    bridge_token: Option<String>,
+) -> Result<(SocketAddr, oneshot::Sender<()>), String> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("无法监听本地端口 {}: {}", bind_addr, e))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
 
+    let token_arc = bridge_token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(Arc::new);
+
     let ctx = ServerCtx {
         coord,
         on_show_window,
         on_config_saved,
+        bridge_token: token_arc,
     };
 
-    let app = Router::new()
-        .route("/health", get(|| async { Json(json!({"ok": true})) }))
+    let api_routes = Router::new()
         .route("/api/dashboard", get(handle_dashboard))
         .route("/api/status", get(handle_dashboard))
         .route("/api/hook", post(handle_hook))
@@ -56,6 +73,23 @@ pub async fn spawn_local_http_server_with_callbacks(
         .route("/api/control", post(handle_control))
         .route("/api/config", post(handle_save_config))
         .route("/api/show", post(handle_show_window))
+        .layer(axum::middleware::from_fn_with_state(
+            ctx.clone(),
+            bridge_token_auth_middleware,
+        ));
+
+    let app = Router::new()
+        .route(
+            "/health",
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "app": "feishu-sync-admin",
+                    "version": env!("CARGO_PKG_VERSION")
+                }))
+            }),
+        )
+        .merge(api_routes)
         .layer(axum::middleware::from_fn(cors_middleware))
         .with_state(ctx);
 
@@ -69,6 +103,35 @@ pub async fn spawn_local_http_server_with_callbacks(
     });
 
     Ok((local_addr, shutdown_tx))
+}
+
+async fn bridge_token_auth_middleware(
+    State(ctx): State<ServerCtx>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> impl IntoResponse {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    if let Some(expected) = ctx.bridge_token.as_ref() {
+        let provided = req
+            .headers()
+            .get("x-bridge-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        if provided != expected.as_str() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "message": "缺少或无效的 X-Bridge-Token 鉴权头"
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 fn is_allowed_local_origin(origin: &str) -> bool {
@@ -134,7 +197,7 @@ fn add_cors_headers(headers: &mut axum::http::HeaderMap, origin: &str) {
     );
     headers.insert(
         "Access-Control-Allow-Headers",
-        HeaderValue::from_static("Content-Type"),
+        HeaderValue::from_static("Content-Type, X-Bridge-Token"),
     );
 }
 

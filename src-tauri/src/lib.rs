@@ -8,4 +8,5 @@ pub mod feishu_ws;
 pub mod hook_client;
 pub mod http_server;
 pub mod transcript;
+pub mod updater;
 pub mod win_sys;
