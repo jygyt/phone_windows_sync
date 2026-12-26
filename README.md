@@ -56,6 +56,8 @@
 
 ## 四、正式发版与接入 `jygyt_web` 自动更新平台
 
+> 📖 **完整发版、灰度晋升、CI 配置、用户升级与故障排查手册**请查阅：[`docs/RELEASE_AND_UPDATE_GUIDE.md`](./docs/RELEASE_AND_UPDATE_GUIDE.md)
+
 本客户端已完整接入 `jygyt_web` 通用 App 自动更新协议（支持 `ETag`/`304` 省流、`Range` 断点续传、防 `https → http` 降级重定向、强制 `SHA-256` 校验，以及 `.zip` 便携静默替换与 `.exe`/`.msi` 安装器双形态升级）：
 
 1. **在 `jygyt_web` 后台创建软件**：
