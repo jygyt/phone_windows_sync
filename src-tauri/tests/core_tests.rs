@@ -341,12 +341,24 @@ fn stop_cards_include_v2_form_input_in_both_remote_and_notify_only_modes() {
         .iter()
         .any(|el| el["tag"] == "input" && el["name"] == "custom_answer"));
 
-    let welcome = build_welcome_card(WorkMode::Remote, false, "无", None);
-    assert!(welcome["body"]["elements"]
+    let welcome = build_welcome_card(
+        WorkMode::Remote,
+        false,
+        "无",
+        &[],
+        &["rust_wvp".to_string(), "yz_easy_iot".to_string()],
+    );
+    let welcome_form = welcome["body"]["elements"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|el| el["tag"] == "form"));
+        .find(|el| el["tag"] == "form")
+        .expect("welcome card must have quick plan form");
+    assert!(welcome_form["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|el| el["tag"] == "select_static" && el["name"] == "target_workspace"));
 }
 
 #[test]
@@ -477,6 +489,7 @@ async fn multi_workspace_pending_slots_do_not_overwrite_and_route_by_form_and_qu
 
     // Submit form directly on Workspace A's card
     let toast = coord.handle_card_event(CardActionEvent {
+        event_id: "ev_ws_a_1".to_string(),
         open_id: "ou_owner".to_string(),
         chat_id: "oc_owner".to_string(),
         open_message_id: String::new(),
@@ -486,6 +499,8 @@ async fn multi_workspace_pending_slots_do_not_overwrite_and_route_by_form_and_qu
         input_value: String::new(),
     });
     assert_eq!(toast["toast"]["type"], "success");
+    assert_eq!(toast["card"]["type"], "raw");
+    assert_eq!(toast["card"]["data"]["schema"], "2.0");
 
     let res_a = h1.await.unwrap();
     assert_eq!(res_a["decision"], "continue");
@@ -627,6 +642,7 @@ async fn completed_task_form_and_idle_chat_launch_new_conversation_while_running
 
     // 1. User submits next-phase plan directly on the completed NotifyOnly card (om_card_2)
     let toast = coord.handle_card_event(CardActionEvent {
+        event_id: "ev_done_1".to_string(),
         open_id: "ou_owner".to_string(),
         chat_id: "oc_owner".to_string(),
         open_message_id: "om_card_2".to_string(),
@@ -811,6 +827,314 @@ async fn http_conversation_launcher_sends_connect_protocol_headers_and_ls_contex
     assert!(coord.dashboard_state(true, "".into(), "".into()).ls_connected);
 
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn security_cors_restricts_untrusted_origins_and_dashboard_masks_secret() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier,
+    ));
+
+    let mut cfg = coord.get_config();
+    cfg.feishu_app_id = "cli_test_id".to_string();
+    cfg.feishu_app_secret = "super_secret_xyz".to_string();
+    coord.update_config(cfg).unwrap();
+
+    let (addr, shutdown_tx) = spawn_local_http_server("127.0.0.1:0", coord.clone(), None)
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Dashboard API must NOT expose raw secret
+    let dash_resp = client
+        .get(format!("http://{}/api/dashboard", addr))
+        .header("Origin", "http://tauri.localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dash_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://tauri.localhost")
+    );
+    let dash_json: Value = dash_resp.json().await.unwrap();
+    assert_eq!(dash_json["has_feishu_app_secret"], true);
+    assert_eq!(dash_json["config"]["feishu_app_secret"], "");
+
+    // 2. Untrusted external origin must NOT receive CORS allow header
+    let evil_resp = client
+        .get(format!("http://{}/api/dashboard", addr))
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(evil_resp.headers().get("access-control-allow-origin").is_none());
+
+    // 3. Updating config with empty secret preserves existing secret
+    let mut next_cfg = coord.get_config();
+    next_cfg.feishu_app_secret = String::new();
+    next_cfg.wait_timeout_sec = 2400;
+    coord.update_config(next_cfg).unwrap();
+    assert_eq!(coord.get_config().feishu_app_secret, "super_secret_xyz");
+    assert_eq!(coord.get_config().wait_timeout_sec, 2400);
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn card_callback_event_id_dedup_prevents_duplicate_launches() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let launcher = Arc::new(MockLauncher::default());
+    let coord = Arc::new(BridgeCoordinator::with_launcher(
+        dir.path().join("config.json"),
+        notifier,
+        launcher.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+    coord.set_mode(WorkMode::NotifyOnly);
+    coord
+        .handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_1",
+            "workspacePaths": ["c:/work/rust_wvp"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "_agyEnv": {
+                "lsAddress": "localhost:62387",
+                "csrfToken": "tok_1",
+                "projectId": "proj_1"
+            }
+        }))
+        .await;
+
+    let ev = CardActionEvent {
+        event_id: "ev_retry_same_001".to_string(),
+        open_id: "ou_owner".to_string(),
+        chat_id: "oc_owner".to_string(),
+        open_message_id: "om_card_2".to_string(),
+        action_name: "submit_plan_any".to_string(),
+        action_value: json!({}),
+        form_value: json!({"next_plan": "开始阶段二开发"}),
+        input_value: String::new(),
+    };
+
+    let r1 = coord.handle_card_event(ev.clone());
+    assert_eq!(r1["toast"]["type"], "success");
+    assert_eq!(r1["card"]["type"], "raw");
+
+    let r2 = coord.handle_card_event(ev);
+    assert_eq!(r2["toast"]["type"], "info");
+    assert!(r2.get("card").is_none());
+
+    for _ in 0..50 {
+        if !launcher.launched.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        launcher.launched.lock().unwrap().len(),
+        1,
+        "duplicate event_id must NOT trigger second CreateConversation"
+    );
+}
+
+#[tokio::test]
+async fn workspace_scoped_queue_and_multi_pending_ambiguity_guard() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+
+    // 1. Queue instruction specifically for yz_easy_iot
+    coord
+        .handle_feishu_text(
+            "ou_owner",
+            "oc_owner",
+            "/queue yz_easy_iot 完成后执行打包",
+            "m_q1",
+        )
+        .await;
+
+    // rust_wvp finishes -> must NOT steal yz_easy_iot's queued instruction!
+    let c1 = coord.clone();
+    let h_rust = tokio::spawn(async move {
+        c1.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_rust",
+            "workspacePaths": ["c:/work/rust_wvp"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))
+        .await
+    });
+    for _ in 0..50 {
+        if coord.snapshot().pending_list.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(coord.snapshot().pending_list[0].workspace_name, "rust_wvp");
+
+    // yz_easy_iot finishes -> DOES consume its own queued instruction!
+    let out_iot = coord
+        .handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_iot",
+            "workspacePaths": ["c:/work/yz_easy_iot"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))
+        .await;
+    assert_eq!(out_iot["decision"], "continue");
+    assert!(out_iot["reason"].as_str().unwrap().contains("完成后执行打包"));
+
+    // 2. Now make jiapu-app pending too (2 pending workspaces: rust_wvp + jiapu-app)
+    let c2 = coord.clone();
+    let h_jiapu = tokio::spawn(async move {
+        c2.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_jiapu",
+            "workspacePaths": ["c:/work/jiapu-app"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))
+        .await
+    });
+    for _ in 0..50 {
+        if coord.snapshot().pending_list.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Untargeted chat text must NOT guess when 2 workspaces are pending!
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "继续下一步", "m_ambig")
+        .await;
+    assert_eq!(coord.snapshot().pending_list.len(), 2);
+
+    // Explicit `@rust_wvp` routing resolves ONLY rust_wvp
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "@rust_wvp 跑集成测试", "m_target_rust")
+        .await;
+    let res_rust = h_rust.await.unwrap();
+    assert_eq!(res_rust["decision"], "continue");
+    assert!(res_rust["reason"].as_str().unwrap().contains("跑集成测试"));
+    assert_eq!(coord.snapshot().pending_list.len(), 1);
+    assert_eq!(coord.snapshot().pending_list[0].workspace_name, "jiapu-app");
+
+    // Release remaining jiapu-app cleanly
+    coord.release_pending();
+    let _ = h_jiapu.await;
+}
+
+#[tokio::test]
+async fn sessions_persist_across_restart_and_apply_configured_continuation_model() {
+    let dir = tempdir().unwrap();
+    let store_path = dir.path().join("config.json");
+
+    {
+        let notifier = Arc::new(MockNotifier::default());
+        let coord1 = Arc::new(BridgeCoordinator::new(store_path.clone(), notifier));
+        let mut cfg = coord1.get_config();
+        cfg.continuation_model = "pro".to_string();
+        coord1.update_config(cfg).unwrap();
+        coord1
+            .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+            .await;
+        coord1.set_mode(WorkMode::NotifyOnly);
+        coord1
+            .handle_hook_event(json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv_persist_1",
+                "workspacePaths": ["c:/work/jiapu-app"],
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true,
+                "modelName": "auto",
+                "lastUserInput": "实现农历选择",
+                "_agyEnv": {
+                    "projectId": "proj_jiapu"
+                }
+            }))
+            .await;
+    }
+
+    // Restart coordinator from disk!
+    let notifier2 = Arc::new(MockNotifier::default());
+    let launcher2 = Arc::new(MockLauncher::default());
+    let coord2 = Arc::new(BridgeCoordinator::with_launcher(
+        store_path,
+        notifier2,
+        launcher2.clone(),
+    ));
+    coord2.register_ls_context(
+        LsEndpoint {
+            address: "localhost:62387".to_string(),
+            csrf_token: "tok_restarted".to_string(),
+        },
+        None,
+        None,
+        None,
+        None,
+    );
+
+    // Submit historical card om_card_2 after restart!
+    let resp = coord2.handle_card_event(CardActionEvent {
+        event_id: "ev_after_restart_1".to_string(),
+        open_id: "ou_owner".to_string(),
+        chat_id: "oc_owner".to_string(),
+        open_message_id: "om_card_2".to_string(),
+        action_name: "submit_plan_old".to_string(),
+        action_value: json!({}),
+        form_value: json!({"next_plan": "补全族谱导出 PDF"}),
+        input_value: String::new(),
+    });
+    assert_eq!(resp["toast"]["type"], "success");
+
+    for _ in 0..50 {
+        if !launcher2.launched.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let launched = launcher2.launched.lock().unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].1.project_id.as_deref(), Some("proj_jiapu"));
+    assert_eq!(launched[0].1.model.as_deref(), Some("pro"));
+    assert!(launched[0].1.prompt_text.contains("jiapu-app"));
+    assert!(launched[0].1.prompt_text.contains("补全族谱导出 PDF"));
+}
+
+#[test]
+fn transcript_artifacts_load_content_lazily_on_demand() {
+    let dir = tempdir().unwrap();
+    let brain = dir.path().join("brain_lazy");
+    fs::create_dir_all(&brain).unwrap();
+    fs::write(brain.join("spec.md"), "# 延迟读取测试\n详细内容").unwrap();
+
+    let ctx = extract_turn_context("", brain.to_str().unwrap(), "");
+    assert_eq!(ctx.artifacts.len(), 1);
+    assert_eq!(ctx.artifacts[0].name, "spec.md");
+    assert!(
+        ctx.artifacts[0].content.is_empty(),
+        "artifact markdown body should be lazy-loaded on demand"
+    );
+    assert!(ctx.artifacts[0].load_content().contains("延迟读取测试"));
 }
 
 #[test]

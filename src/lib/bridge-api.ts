@@ -76,12 +76,15 @@ export const bridgeApi = {
     return r.message;
   },
 
-  async clearQueuedInstruction(): Promise<void> {
+  async clearQueuedInstruction(workspace?: string): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("clear_queued_instruction");
+      await invoke("clear_queued_instruction", { workspace: workspace ?? null });
       return;
     }
-    await httpFallback("/api/control", "POST", { action: "clear_queue" });
+    await httpFallback("/api/control", "POST", {
+      action: "clear_queue",
+      workspace,
+    });
   },
 
   async unbindFeishuUser(): Promise<string> {

@@ -27,6 +27,10 @@ impl WorkMode {
     }
 }
 
+fn default_continuation_model() -> String {
+    "pro".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfigDto {
     pub feishu_app_id: String,
@@ -39,6 +43,8 @@ pub struct AppConfigDto {
     pub auto_start: bool,
     pub close_to_tray: bool,
     pub command_guard: bool,
+    #[serde(default = "default_continuation_model")]
+    pub continuation_model: String,
 }
 
 impl Default for AppConfigDto {
@@ -54,6 +60,7 @@ impl Default for AppConfigDto {
             auto_start: false,
             close_to_tray: true,
             command_guard: false,
+            continuation_model: default_continuation_model(),
         }
     }
 }
@@ -99,6 +106,9 @@ impl PersistedStore {
                 }
                 if parsed.config.wait_timeout_sec < 10 {
                     parsed.config.wait_timeout_sec = 1800;
+                }
+                if parsed.config.continuation_model.trim().is_empty() {
+                    parsed.config.continuation_model = default_continuation_model();
                 }
                 return parsed;
             }

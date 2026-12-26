@@ -83,6 +83,7 @@ const EMPTY_CONFIG: AppConfigDto = {
   auto_start: false,
   close_to_tray: true,
   command_guard: false,
+  continuation_model: "pro",
 };
 
 export default function App() {
@@ -740,28 +741,58 @@ export default function App() {
                       );
                     })}
                   </div>
-                ) : state.queued_instruction ? (
+                ) : (state.queued_list?.length ?? 0) > 0 || state.queued_instruction ? (
                   <Card className="border-emerald-500/30 bg-emerald-500/5">
-                    <CardContent className="flex items-center justify-between gap-4 p-4">
-                      <div>
+                    <CardContent className="space-y-2.5 p-4">
+                      <div className="flex items-center justify-between gap-4">
                         <div className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                          📌 已有排队中的下一步指令（待当前 AI 步骤一结束将自动下发）
+                          📌 按工作区隔离的排队指令（对应工作区当前步骤一结束将自动下发）
                         </div>
-                        <div className="mt-1 text-sm font-medium">
-                          「{state.queued_instruction}」
-                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={async () => {
+                            await bridgeApi.clearQueuedInstruction();
+                            notify("已清空全部排队指令");
+                            fetchState();
+                          }}
+                        >
+                          全部清空
+                        </Button>
                       </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={async () => {
-                          await bridgeApi.clearQueuedInstruction();
-                          notify("已清空排队指令");
-                          fetchState();
-                        }}
-                      >
-                        取消排队
-                      </Button>
+                      <div className="space-y-2">
+                        {(state.queued_list?.length
+                          ? state.queued_list
+                          : state.queued_instruction
+                          ? [{ workspace_name: "", instruction: state.queued_instruction }]
+                          : []
+                        ).map((q, idx) => (
+                          <div
+                            key={`${q.workspace_name || "any"}-${idx}`}
+                            className="flex items-center justify-between gap-3 rounded-lg border bg-background/70 px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <Badge variant="outline" className="mr-2">
+                                {q.workspace_name || "任意工作区"}
+                              </Badge>
+                              <span className="font-medium">「{q.instruction}」</span>
+                            </div>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={async () => {
+                                await bridgeApi.clearQueuedInstruction(
+                                  q.workspace_name || undefined
+                                );
+                                notify("已取消该排队指令");
+                                fetchState();
+                              }}
+                            >
+                              取消
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
                     </CardContent>
                   </Card>
                 ) : null}
@@ -975,7 +1006,14 @@ export default function App() {
                     </div>
 
                     <div className="space-y-1.5">
-                      <label className="text-xs font-medium">App Secret</label>
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-medium">App Secret</label>
+                        {state?.has_feishu_app_secret && (
+                          <span className="text-[11px] text-emerald-500">
+                            已加密脱敏保护（留空保存将保持原密钥不变）
+                          </span>
+                        )}
+                      </div>
                       <div className="relative flex items-center">
                         <Input
                           type={showSecret ? "text" : "password"}
@@ -984,7 +1022,11 @@ export default function App() {
                             setFormCfg({ ...formCfg, feishu_app_secret: e.target.value.trim() });
                             setFormDirty(true);
                           }}
-                          placeholder="输入飞书应用的 App Secret"
+                          placeholder={
+                            state?.has_feishu_app_secret
+                              ? "已保存 App Secret（留空不变，输入新值可覆盖）"
+                              : "输入飞书应用的 App Secret"
+                          }
                           className="pr-9 font-mono"
                         />
                         <button
@@ -1003,7 +1045,7 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                       <div className="space-y-1.5">
                         <label className="text-xs font-medium">首次绑定配对码（可选）</label>
                         <Input
@@ -1031,6 +1073,27 @@ export default function App() {
                             setFormDirty(true);
                           }}
                         />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium">手机续接新会话模型</label>
+                        <select
+                          aria-label="手机续接新会话模型"
+                          value={formCfg.continuation_model || "pro"}
+                          onChange={(e) => {
+                            setFormCfg({
+                              ...formCfg,
+                              continuation_model: e.target.value,
+                            });
+                            setFormDirty(true);
+                          }}
+                          className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          <option value="pro">Pro（推荐，复杂代码任务）</option>
+                          <option value="flash">Flash（更快更轻量）</option>
+                          <option value="flash_lite">Flash Lite（极速简单任务）</option>
+                          <option value="follow">跟随原会话模型</option>
+                        </select>
                       </div>
                     </div>
 

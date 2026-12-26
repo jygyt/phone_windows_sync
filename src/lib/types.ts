@@ -27,6 +27,11 @@ export interface LogEntry {
   message: string;
 }
 
+export interface QueuedInstruction {
+  workspace_name: string;
+  instruction: string;
+}
+
 export interface AppConfigDto {
   feishu_app_id: string;
   feishu_app_secret: string;
@@ -38,6 +43,7 @@ export interface AppConfigDto {
   auto_start: boolean;
   close_to_tray: boolean;
   command_guard: boolean;
+  continuation_model: string;
 }
 
 export interface DashboardState {
@@ -49,7 +55,9 @@ export interface DashboardState {
   pending: PendingItem | null;
   pending_list: PendingItem[];
   ls_connected: boolean;
+  has_feishu_app_secret: boolean;
   queued_instruction: string | null;
+  queued_list: QueuedInstruction[];
   total_synced: number;
   total_questions: number;
   plugin_installed: boolean;

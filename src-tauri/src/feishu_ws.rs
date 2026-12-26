@@ -292,6 +292,12 @@ async fn ws_supervisor_loop(
                                             );
                                         }
                                     } else if ev_type == "card.action.trigger" || msg_type == "card" {
+                                        let event_id = ev_json
+                                            .pointer("/header/event_id")
+                                            .or_else(|| ev_json.pointer("/event/token"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
                                         let open_id = ev_json
                                             .pointer("/event/operator/open_id")
                                             .or_else(|| ev_json.pointer("/open_id"))
@@ -346,6 +352,7 @@ async fn ws_supervisor_loop(
                                             .to_string();
 
                                         callback_resp = Some(coord.handle_card_event(CardActionEvent {
+                                            event_id,
                                             open_id,
                                             chat_id,
                                             open_message_id,

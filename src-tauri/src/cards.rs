@@ -36,33 +36,58 @@ fn multiline_input_form(
     label: &str,
     placeholder: &str,
     button_text: &str,
+    workspace_options: Option<&[String]>,
 ) -> Value {
+    let mut elements = Vec::new();
+    if let Some(workspaces) = workspace_options {
+        if !workspaces.is_empty() {
+            let opts: Vec<Value> = workspaces
+                .iter()
+                .take(15)
+                .map(|ws| {
+                    json!({
+                        "text": { "tag": "plain_text", "content": ws },
+                        "value": ws
+                    })
+                })
+                .collect();
+            elements.push(json!({
+                "tag": "select_static",
+                "name": "target_workspace",
+                "width": "fill",
+                "placeholder": { "tag": "plain_text", "content": "选择目标工作区（默认最近活跃）" },
+                "initial_option": workspaces[0],
+                "options": opts
+            }));
+        }
+    }
+
+    elements.push(json!({
+        "tag": "input",
+        "name": input_name,
+        "required": true,
+        "input_type": "multiline_text",
+        "width": "fill",
+        "rows": 3,
+        "auto_resize": true,
+        "max_rows": 6,
+        "max_length": 1000,
+        "label": { "tag": "plain_text", "content": label },
+        "placeholder": { "tag": "plain_text", "content": placeholder }
+    }));
+    elements.push(json!({
+        "tag": "button",
+        "name": submit_btn_name,
+        "form_action_type": "submit",
+        "type": "primary",
+        "text": { "tag": "plain_text", "content": button_text }
+    }));
+
     json!({
         "tag": "form",
         "name": form_name,
         "direction": "vertical",
-        "elements": [
-            {
-                "tag": "input",
-                "name": input_name,
-                "required": true,
-                "input_type": "multiline_text",
-                "width": "fill",
-                "rows": 3,
-                "auto_resize": true,
-                "max_rows": 6,
-                "max_length": 1000,
-                "label": { "tag": "plain_text", "content": label },
-                "placeholder": { "tag": "plain_text", "content": placeholder }
-            },
-            {
-                "tag": "button",
-                "name": submit_btn_name,
-                "form_action_type": "submit",
-                "type": "primary",
-                "text": { "tag": "plain_text", "content": button_text }
-            }
-        ]
+        "elements": elements
     })
 }
 
@@ -70,19 +95,22 @@ pub fn build_welcome_card(
     mode: WorkMode,
     command_guard: bool,
     pending_desc: &str,
-    queued_instruction: Option<&str>,
+    queued_items: &[String],
+    known_workspaces: &[String],
 ) -> Value {
     let guard_text = if command_guard {
         "开启（终端命令需手机审批）"
     } else {
         "关闭（仅完成与提问时互动）"
     };
-    let queue_text = queued_instruction
-        .map(|q| format!("「{}」", q))
-        .unwrap_or_else(|| "无".to_string());
+    let queue_text = if queued_items.is_empty() {
+        "无".to_string()
+    } else {
+        queued_items.join("；")
+    };
 
     let md = format!(
-        "**当前模式**：{}\n**命令审批**：{}\n**当前挂起任务**：{}\n**排队下一步指令**：{}\n\n**手机交互方式**：\n- 在任务卡片输入框填写下阶段计划并点提交（支持多工作区互不干扰）\n- 在聊天框直接打字或长按引用某张卡片回复：挂起中直接续接，已结束自动拉起新会话\n- 常用口令：`/status` 状态 | `/plan` 计划全文 | `/full` 回复全文 | `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 电脑前",
+        "**当前模式**：{}\n**命令审批**：{}\n**当前挂起任务**：{}\n**排队下一步指令**：{}\n\n**手机交互方式**：\n- 在任务卡片输入框填写下阶段计划并点提交（支持多工作区互不干扰）\n- 在聊天框直接打字、长按引用某张卡片回复，或发送 `@工作区名 指令`\n- 常用口令：`/status` 状态 | `/list` 工作区列表 | `/plan` 计划全文 | `/full` 回复全文 | `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 电脑前",
         mode.label(),
         guard_text,
         pending_desc,
@@ -91,6 +119,7 @@ pub fn build_welcome_card(
 
     json!({
         "schema": "2.0",
+        "config": { "update_multi": true },
         "header": {
             "title": { "tag": "plain_text", "content": "🤖 Antigravity 电脑 ⇄ 安卓飞书控制台" },
             "template": "indigo"
@@ -105,7 +134,8 @@ pub fn build_welcome_card(
                     "submit_new_task",
                     "快捷下发指令 / 下阶段计划",
                     "输入要让电脑执行的下一步计划或新任务...",
-                    "🚀 发送计划并执行"
+                    "🚀 发送计划并执行",
+                    Some(known_workspaces),
                 ),
                 { "tag": "hr" },
                 callback_button("📱 开启远程值守模式", json!({"action": "set_mode", "mode": "remote"}), "default"),
@@ -167,6 +197,7 @@ pub fn build_stop_card(
             "输入下阶段要执行的计划 / 修改意见",
             "例如：按方案 B 继续实现，并补齐单元测试与接口文档...",
             "🚀 按以上计划继续执行",
+            None,
         ));
         elements.push(json!({ "tag": "hr" }));
         elements.push(json!({
@@ -204,6 +235,7 @@ pub fn build_stop_card(
             "输入下阶段要执行的计划（将自动拉起新会话继续）",
             "本轮已完成，直接输入下一阶段要执行的任务或指令...",
             "🚀 按以上计划继续执行",
+            None,
         ));
         elements.push(json!({ "tag": "hr" }));
         if truncated || !artifact_names.is_empty() {
@@ -223,6 +255,7 @@ pub fn build_stop_card(
 
     json!({
         "schema": "2.0",
+        "config": { "update_multi": true },
         "header": {
             "title": { "tag": "plain_text", "content": title },
             "template": template
@@ -286,6 +319,7 @@ pub fn build_ask_question_card(
         "自定义回答",
         "输入你的具体选择或补充说明...",
         "✉️ 提交自定义回答",
+        None,
     ));
     elements.push(callback_button(
         "💻 释放回电脑端回答",
@@ -295,6 +329,7 @@ pub fn build_ask_question_card(
 
     json!({
         "schema": "2.0",
+        "config": { "update_multi": true },
         "header": {
             "title": { "tag": "plain_text", "content": "❓ AI 需要你做出选择" },
             "template": "orange"
@@ -326,6 +361,7 @@ pub fn build_command_guard_card(
     );
     json!({
         "schema": "2.0",
+        "config": { "update_multi": true },
         "header": {
             "title": { "tag": "plain_text", "content": "🛡️ 终端命令等待手机审批" },
             "template": "wathet"
@@ -341,9 +377,54 @@ pub fn build_command_guard_card(
     })
 }
 
+/// Compact Card JSON 2.0 returned inside `card.action.trigger` callback responses to update
+/// the card in-place so users immediately see handled state and cannot double-submit.
+pub fn build_resolved_card(
+    title: &str,
+    template: &str,
+    workspace_name: &str,
+    status_line: &str,
+    detail: &str,
+    extra_hint: Option<&str>,
+) -> Value {
+    let ws = if workspace_name.is_empty() {
+        "默认工作区"
+    } else {
+        workspace_name
+    };
+    let (detail_preview, _) = truncate_chars(detail, 500);
+    let mut lines = vec![
+        format!("**工作区**：`{}`", ws),
+        format!("**处理状态**：{}", status_line),
+    ];
+    if !detail_preview.is_empty() {
+        lines.push(format!("**下发内容**：\n{}", detail_preview));
+    }
+    if let Some(hint) = extra_hint {
+        if !hint.trim().is_empty() {
+            lines.push(format!("---\n💡 {}", hint.trim()));
+        }
+    }
+
+    json!({
+        "schema": "2.0",
+        "config": { "update_multi": true },
+        "header": {
+            "title": { "tag": "plain_text", "content": title },
+            "template": template
+        },
+        "body": {
+            "elements": [
+                { "tag": "markdown", "content": lines.join("\n") }
+            ]
+        }
+    })
+}
+
 pub fn build_alert_card(title: &str, workspace_name: &str, message: &str) -> Value {
     json!({
         "schema": "2.0",
+        "config": { "update_multi": true },
         "header": {
             "title": { "tag": "plain_text", "content": title },
             "template": "red"

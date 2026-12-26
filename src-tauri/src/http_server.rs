@@ -71,22 +71,63 @@ pub async fn spawn_local_http_server_with_callbacks(
     Ok((local_addr, shutdown_tx))
 }
 
+fn is_allowed_local_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if matches!(
+        trimmed,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    for prefix in ["http://localhost", "http://127.0.0.1"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.is_empty()
+                || (rest.starts_with(':')
+                    && rest.len() > 1
+                    && rest[1..].chars().all(|c| c.is_ascii_digit()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn cors_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> impl IntoResponse {
+    let origin = req
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
     if req.method() == Method::OPTIONS {
+        if let Some(ref orig) = origin {
+            if !is_allowed_local_origin(orig) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
         let mut resp = StatusCode::NO_CONTENT.into_response();
-        add_cors_headers(resp.headers_mut());
+        if let Some(orig) = origin.as_deref().filter(|o| is_allowed_local_origin(o)) {
+            add_cors_headers(resp.headers_mut(), orig);
+        }
         return resp;
     }
+
     let mut resp = next.run(req).await;
-    add_cors_headers(resp.headers_mut());
+    if let Some(orig) = origin.as_deref().filter(|o| is_allowed_local_origin(o)) {
+        add_cors_headers(resp.headers_mut(), orig);
+    }
     resp
 }
 
-fn add_cors_headers(headers: &mut axum::http::HeaderMap) {
-    headers.insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
+fn add_cors_headers(headers: &mut axum::http::HeaderMap, origin: &str) {
+    if let Ok(val) = HeaderValue::from_str(origin) {
+        headers.insert("Access-Control-Allow-Origin", val);
+    }
+    headers.insert("Vary", HeaderValue::from_static("Origin"));
     headers.insert(
         "Access-Control-Allow-Methods",
         HeaderValue::from_static("GET, POST, OPTIONS"),
@@ -162,10 +203,11 @@ async fn handle_save_config(
     State(ctx): State<ServerCtx>,
     Json(cfg): Json<AppConfigDto>,
 ) -> impl IntoResponse {
-    match ctx.coord.update_config(cfg.clone()) {
+    match ctx.coord.update_config(cfg) {
         Ok(()) => {
+            let effective = ctx.coord.get_config();
             if let Some(cb) = ctx.on_config_saved.as_ref() {
-                cb(cfg);
+                cb(effective);
             }
             (
                 StatusCode::OK,
@@ -229,7 +271,8 @@ async fn handle_control(
             (StatusCode::OK, Json(json!({"ok": true, "message": msg})))
         }
         "clear_queue" => {
-            ctx.coord.clear_queued_instruction();
+            let ws = payload.get("workspace").and_then(|v| v.as_str());
+            ctx.coord.clear_queued_instruction_for(ws);
             (StatusCode::OK, Json(json!({"ok": true, "message": "已清空排队指令"})))
         }
         "unbind" => {

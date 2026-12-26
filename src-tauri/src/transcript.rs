@@ -2,17 +2,30 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactInfo {
     pub name: String,
     pub path: String,
     pub mtime: u64,
+    #[serde(default)]
     pub content: String,
 }
 
-#[derive(Debug, Clone, Default)]
+impl ArtifactInfo {
+    pub fn load_content(&self) -> String {
+        if !self.content.is_empty() {
+            return self.content.clone();
+        }
+        fs::read_to_string(&self.path)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TurnContext {
     pub user_request: String,
     pub latest_response: String,
@@ -79,25 +92,23 @@ fn discover_artifacts_recursive(base: &Path, current: &Path, out: &mut Vec<Artif
             }
             discover_artifacts_recursive(base, &path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            if let Ok(content) = fs::read_to_string(&path) {
-                let mtime = fs::metadata(&path)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("artifact.md")
-                    .to_string();
-                out.push(ArtifactInfo {
-                    name,
-                    path: path.to_string_lossy().to_string(),
-                    mtime,
-                    content: content.trim().to_string(),
-                });
-            }
+            let mtime = fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("artifact.md")
+                .to_string();
+            out.push(ArtifactInfo {
+                name,
+                path: path.to_string_lossy().to_string(),
+                mtime,
+                content: String::new(),
+            });
         }
     }
 }

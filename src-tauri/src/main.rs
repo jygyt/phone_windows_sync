@@ -20,7 +20,7 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 struct AppRuntime {
     coord: Arc<BridgeCoordinator>,
     notifier: Arc<FeishuHttpNotifier>,
-    ws_ctrl: FeishuWsController,
+    ws_ctrl: Arc<FeishuWsController>,
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -48,16 +48,17 @@ fn set_work_mode(mode: WorkMode, rt: State<'_, AppRuntime>) {
 
 #[tauri::command]
 fn save_app_config(config: AppConfigDto, rt: State<'_, AppRuntime>) -> Result<String, String> {
-    rt.coord.update_config(config.clone())?;
-    apply_prevent_sleep(config.prevent_sleep);
+    rt.coord.update_config(config)?;
+    let effective = rt.coord.get_config();
+    apply_prevent_sleep(effective.prevent_sleep);
     if let Ok(exe) = std::env::current_exe() {
-        let _ = apply_auto_start(config.auto_start, &exe);
+        let _ = apply_auto_start(effective.auto_start, &exe);
     }
 
     let creds = FeishuCredentials {
-        app_id: config.feishu_app_id,
-        app_secret: config.feishu_app_secret,
-        domain: config.feishu_domain,
+        app_id: effective.feishu_app_id,
+        app_secret: effective.feishu_app_secret,
+        domain: effective.feishu_domain,
     };
     rt.notifier.update_credentials(creds.clone());
     rt.ws_ctrl.reload(creds);
@@ -95,8 +96,8 @@ fn resolve_pending_from_pc(
 }
 
 #[tauri::command]
-fn clear_queued_instruction(rt: State<'_, AppRuntime>) {
-    rt.coord.clear_queued_instruction();
+fn clear_queued_instruction(workspace: Option<String>, rt: State<'_, AppRuntime>) {
+    rt.coord.clear_queued_instruction_for(workspace.as_deref());
 }
 
 #[tauri::command]
@@ -226,17 +227,42 @@ fn main() {
         notifier.clone(),
     ));
 
+    let ws_ctrl_slot: Arc<OnceLock<Arc<FeishuWsController>>> = Arc::new(OnceLock::new());
+
     // Bind local HTTP port immediately at process start (<5ms) BEFORE WebView2 initialization.
     // If port is already bound by an existing instance, wake its window and exit cleanly.
     let show_slot = Arc::clone(&app_handle_slot);
+    let notifier_for_http = Arc::clone(&notifier);
+    let ws_slot_for_http = Arc::clone(&ws_ctrl_slot);
     let bind_res = tauri::async_runtime::block_on(async {
         let show_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(h) = show_slot.get() {
                 show_main_window(h);
             }
         });
+        let cfg_cb: Arc<dyn Fn(AppConfigDto) + Send + Sync> = Arc::new(move |cfg| {
+            apply_prevent_sleep(cfg.prevent_sleep);
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = apply_auto_start(cfg.auto_start, &exe);
+            }
+            let creds = FeishuCredentials {
+                app_id: cfg.feishu_app_id,
+                app_secret: cfg.feishu_app_secret,
+                domain: cfg.feishu_domain,
+            };
+            notifier_for_http.update_credentials(creds.clone());
+            if let Some(ws) = ws_slot_for_http.get() {
+                ws.reload(creds);
+            }
+        });
         let bind_str = format!("127.0.0.1:{}", port);
-        spawn_local_http_server_with_callbacks(&bind_str, coord.clone(), Some(show_cb), None).await
+        spawn_local_http_server_with_callbacks(
+            &bind_str,
+            coord.clone(),
+            Some(show_cb),
+            Some(cfg_cb),
+        )
+        .await
     });
 
     if bind_res.is_err() {
@@ -249,9 +275,10 @@ fn main() {
         return;
     }
 
-    let ws_ctrl = tauri::async_runtime::block_on(async {
+    let ws_ctrl = Arc::new(tauri::async_runtime::block_on(async {
         FeishuWsController::spawn(init_creds, coord.clone())
-    });
+    }));
+    let _ = ws_ctrl_slot.set(Arc::clone(&ws_ctrl));
 
     if let Some(hook_exe) = locate_sibling_hook_exe() {
         let _ = install_global_plugin(None, &hook_exe);

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,8 +14,8 @@ use crate::agy_api::{
     ConversationLauncher, HttpConversationLauncher, LaunchConversationRequest, LsEndpoint,
 };
 use crate::cards::{
-    build_alert_card, build_ask_question_card, build_command_guard_card, build_stop_card,
-    build_welcome_card,
+    build_alert_card, build_ask_question_card, build_command_guard_card, build_resolved_card,
+    build_stop_card, build_welcome_card,
 };
 use crate::config::{AppConfigDto, PersistedStore, WorkMode};
 use crate::transcript::{extract_turn_context, TurnContext};
@@ -27,6 +28,7 @@ pub trait Notifier: Send + Sync {
 
 #[derive(Debug, Clone, Default)]
 pub struct CardActionEvent {
+    pub event_id: String,
     pub open_id: String,
     pub chat_id: String,
     pub open_message_id: String,
@@ -43,6 +45,12 @@ pub struct PendingSnapshot {
     pub workspace_name: String,
     pub summary: String,
     pub waiting_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueuedInstruction {
+    pub workspace_name: String,
+    pub instruction: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +82,9 @@ pub struct DashboardState {
     pub pending: Option<PendingSnapshot>,
     pub pending_list: Vec<PendingSnapshot>,
     pub ls_connected: bool,
+    pub has_feishu_app_secret: bool,
     pub queued_instruction: Option<String>,
+    pub queued_list: Vec<QueuedInstruction>,
     pub total_synced: u64,
     pub total_questions: u64,
     pub plugin_installed: bool,
@@ -105,16 +115,25 @@ struct PendingSlot {
     tx: oneshot::Sender<Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionRecord {
+    #[serde(default)]
     request_id: String,
+    #[serde(default)]
     card_message_id: Option<String>,
+    #[serde(default)]
     conversation_id: String,
+    #[serde(default)]
     workspace_name: String,
+    #[serde(default)]
     workspace_path: String,
+    #[serde(default)]
     project_id: Option<String>,
+    #[serde(default)]
     environment_id: Option<String>,
+    #[serde(default)]
     model_name: String,
+    #[serde(default)]
     turn_context: TurnContext,
 }
 
@@ -136,10 +155,11 @@ struct InnerState {
     ws_state: String,
     ws_message: String,
     seen_messages: VecDeque<String>,
+    seen_card_events: VecDeque<String>,
     pending_slots: Vec<PendingSlot>,
     recent_sessions: VecDeque<SessionRecord>,
     ls_endpoint: Option<LsEndpoint>,
-    queued_instruction: Option<String>,
+    queued_instructions: Vec<QueuedInstruction>,
     last_context: Option<TurnContext>,
     history: VecDeque<HistoryRecord>,
     logs: VecDeque<LogEntry>,
@@ -148,6 +168,49 @@ struct InnerState {
 
 fn now_hms() -> String {
     Local::now().format("%H:%M:%S").to_string()
+}
+
+fn sessions_store_path(store_path: &Path) -> PathBuf {
+    store_path.with_file_name("sessions.json")
+}
+
+fn load_persisted_sessions(path: &Path) -> VecDeque<SessionRecord> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return VecDeque::with_capacity(48);
+    };
+    let Ok(mut list) = serde_json::from_str::<Vec<SessionRecord>>(&raw) else {
+        return VecDeque::with_capacity(48);
+    };
+    list.truncate(48);
+    VecDeque::from(list)
+}
+
+fn save_persisted_sessions(path: &Path, sessions: &VecDeque<SessionRecord>) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let compact: Vec<SessionRecord> = sessions
+        .iter()
+        .take(36)
+        .map(|s| {
+            let mut copy = s.clone();
+            // Keep persisted latest_response bounded so sessions.json stays lightweight
+            if copy.turn_context.latest_response.chars().count() > 2400 {
+                copy.turn_context.latest_response =
+                    copy.turn_context.latest_response.chars().take(2400).collect();
+            }
+            for art in &mut copy.turn_context.artifacts {
+                art.content.clear();
+            }
+            copy
+        })
+        .collect();
+    if let Ok(json_str) = serde_json::to_string_pretty(&compact) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json_str).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
 }
 
 fn workspace_path_str(payload: &Value) -> String {
@@ -221,6 +284,24 @@ fn chunk_chars(text: &str, max_chars: usize) -> Vec<String> {
         .collect()
 }
 
+fn is_workspace_token(token: &str) -> bool {
+    token.len() >= 2
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn parse_at_workspace_prefix(text: &str) -> Option<(String, String)> {
+    let rest = text.trim().strip_prefix('@')?;
+    let split_idx = rest.find(char::is_whitespace)?;
+    let ws = rest[..split_idx].trim();
+    let body = rest[split_idx..].trim();
+    if ws.is_empty() || body.is_empty() {
+        return None;
+    }
+    Some((ws.to_string(), body.to_string()))
+}
+
 fn continue_json(instruction: &str) -> Value {
     json!({
         "decision": "continue",
@@ -232,6 +313,16 @@ fn answer_question_json(answer: &str) -> Value {
     json!({
         "decision": "deny",
         "reason": format!("用户已通过手机飞书回答了该问题：{}\n请直接采用该回答继续推进任务，不要再次调用 ask_question。", answer)
+    })
+}
+
+fn callback_toast_with_card(toast_type: &str, toast_msg: &str, card_data: Value) -> Value {
+    json!({
+        "toast": { "type": toast_type, "content": toast_msg },
+        "card": {
+            "type": "raw",
+            "data": card_data
+        }
     })
 }
 
@@ -280,6 +371,7 @@ fn build_continuation_prompt(session: Option<&SessionRecord>, instruction: &str)
 
 pub struct BridgeCoordinator {
     store_path: PathBuf,
+    sessions_path: PathBuf,
     notifier: Arc<dyn Notifier>,
     launcher: Arc<dyn ConversationLauncher>,
     inner: Mutex<InnerState>,
@@ -295,7 +387,10 @@ impl BridgeCoordinator {
         notifier: Arc<dyn Notifier>,
         launcher: Arc<dyn ConversationLauncher>,
     ) -> Self {
+        let sessions_path = sessions_store_path(&store_path);
         let store = PersistedStore::load(&store_path);
+        let persisted_sessions = load_persisted_sessions(&sessions_path);
+        let last_context = persisted_sessions.front().map(|s| s.turn_context.clone());
         let ws_msg = if store.config.feishu_app_id.is_empty() {
             "请在「飞书机器人配置」填入 App ID 与 App Secret".to_string()
         } else {
@@ -306,11 +401,12 @@ impl BridgeCoordinator {
             ws_state: "disconnected".to_string(),
             ws_message: ws_msg,
             seen_messages: VecDeque::with_capacity(500),
+            seen_card_events: VecDeque::with_capacity(500),
             pending_slots: Vec::new(),
-            recent_sessions: VecDeque::with_capacity(48),
+            recent_sessions: persisted_sessions,
             ls_endpoint: None,
-            queued_instruction: None,
-            last_context: None,
+            queued_instructions: Vec::new(),
+            last_context,
             history: VecDeque::with_capacity(80),
             logs: VecDeque::with_capacity(250),
             next_log_id: 1,
@@ -318,6 +414,7 @@ impl BridgeCoordinator {
         Self::push_log_locked(&mut inner, "INFO", "system", "本地同步协调器已初始化");
         Self {
             store_path,
+            sessions_path,
             notifier,
             launcher,
             inner: Mutex::new(inner),
@@ -359,7 +456,7 @@ impl BridgeCoordinator {
         }
     }
 
-    fn record_session_locked(inner: &mut InnerState, rec: SessionRecord) {
+    fn record_session_locked(&self, inner: &mut InnerState, rec: SessionRecord) {
         if !rec.request_id.is_empty() {
             inner
                 .recent_sessions
@@ -385,6 +482,7 @@ impl BridgeCoordinator {
                 if !rec.model_name.is_empty() {
                     existing.model_name = rec.model_name;
                 }
+                save_persisted_sessions(&self.sessions_path, &inner.recent_sessions);
                 return;
             }
         }
@@ -392,6 +490,7 @@ impl BridgeCoordinator {
         while inner.recent_sessions.len() > 48 {
             inner.recent_sessions.pop_back();
         }
+        save_persisted_sessions(&self.sessions_path, &inner.recent_sessions);
     }
 
     fn insert_pending_locked(inner: &mut InnerState, slot: PendingSlot) {
@@ -436,6 +535,78 @@ impl BridgeCoordinator {
             .map(|p| format!("{} ({})", p.workspace_name, p.kind))
             .collect::<Vec<_>>()
             .join("、")
+    }
+
+    fn queued_descriptions_locked(inner: &InnerState) -> Vec<String> {
+        inner
+            .queued_instructions
+            .iter()
+            .map(|q| {
+                if q.workspace_name.is_empty() {
+                    format!("「{}」", q.instruction)
+                } else {
+                    format!("[{}] 「{}」", q.workspace_name, q.instruction)
+                }
+            })
+            .collect()
+    }
+
+    fn known_workspaces_locked(inner: &InnerState) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in inner.pending_slots.iter().rev() {
+            if !p.workspace_name.is_empty()
+                && p.workspace_name != "默认工作区"
+                && !out.iter().any(|w: &String| w.eq_ignore_ascii_case(&p.workspace_name))
+            {
+                out.push(p.workspace_name.clone());
+            }
+        }
+        for s in inner.recent_sessions.iter() {
+            if !s.workspace_name.is_empty()
+                && s.workspace_name != "默认工作区"
+                && !out.iter().any(|w: &String| w.eq_ignore_ascii_case(&s.workspace_name))
+            {
+                out.push(s.workspace_name.clone());
+            }
+        }
+        out
+    }
+
+    fn set_queued_instruction_locked(
+        inner: &mut InnerState,
+        workspace_name: String,
+        instruction: String,
+    ) {
+        if let Some(existing) = inner
+            .queued_instructions
+            .iter_mut()
+            .find(|q| q.workspace_name.eq_ignore_ascii_case(&workspace_name))
+        {
+            existing.instruction = instruction;
+        } else {
+            inner.queued_instructions.push(QueuedInstruction {
+                workspace_name,
+                instruction,
+            });
+        }
+    }
+
+    fn take_queued_for_workspace_locked(inner: &mut InnerState, workspace: &str) -> Option<String> {
+        if let Some(idx) = inner
+            .queued_instructions
+            .iter()
+            .position(|q| !q.workspace_name.is_empty() && q.workspace_name.eq_ignore_ascii_case(workspace))
+        {
+            return Some(inner.queued_instructions.remove(idx).instruction);
+        }
+        if let Some(idx) = inner
+            .queued_instructions
+            .iter()
+            .position(|q| q.workspace_name.is_empty())
+        {
+            return Some(inner.queued_instructions.remove(idx).instruction);
+        }
+        None
     }
 
     fn resolve_slot_locked(
@@ -491,6 +662,7 @@ impl BridgeCoordinator {
         inner: &InnerState,
         request_id: Option<&str>,
         card_message_id: Option<&str>,
+        workspace_name: Option<&str>,
         allow_latest_fallback: bool,
     ) -> Option<usize> {
         if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -511,6 +683,15 @@ impl BridgeCoordinator {
                 return Some(idx);
             }
         }
+        if let Some(ws) = workspace_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(idx) = inner
+                .pending_slots
+                .iter()
+                .rposition(|p| p.workspace_name.eq_ignore_ascii_case(ws))
+            {
+                return Some(idx);
+            }
+        }
         if allow_latest_fallback && !inner.pending_slots.is_empty() {
             return Some(inner.pending_slots.len() - 1);
         }
@@ -521,6 +702,7 @@ impl BridgeCoordinator {
         inner: &InnerState,
         request_id: Option<&str>,
         card_message_id: Option<&str>,
+        workspace_name: Option<&str>,
     ) -> Option<SessionRecord> {
         if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(s) = inner
@@ -536,6 +718,15 @@ impl BridgeCoordinator {
                 .recent_sessions
                 .iter()
                 .find(|s| s.card_message_id.as_deref() == Some(msg_id))
+            {
+                return Some(s.clone());
+            }
+        }
+        if let Some(ws) = workspace_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(s) = inner
+                .recent_sessions
+                .iter()
+                .find(|s| s.workspace_name.eq_ignore_ascii_case(ws))
             {
                 return Some(s.clone());
             }
@@ -582,7 +773,7 @@ impl BridgeCoordinator {
                 );
             }
             if project_id.is_some() || workspace_name.is_some() || conversation_id.is_some() {
-                Self::record_session_locked(
+                self.record_session_locked(
                     &mut guard,
                     SessionRecord {
                         request_id: String::new(),
@@ -617,7 +808,15 @@ impl BridgeCoordinator {
         if next.bridge_port == 0 {
             next.bridge_port = 18765;
         }
+        if next.continuation_model.trim().is_empty() {
+            next.continuation_model = "pro".to_string();
+        }
         let mut guard = self.inner.lock().map_err(|_| "lock poisoned")?;
+        if next.feishu_app_secret.trim().is_empty()
+            && !guard.store.config.feishu_app_secret.trim().is_empty()
+        {
+            next.feishu_app_secret = guard.store.config.feishu_app_secret.clone();
+        }
         guard.store.config = next;
         guard.store.save(&self.store_path)?;
         Self::push_log_locked(&mut guard, "INFO", "system", "配置已更新并保存");
@@ -648,7 +847,13 @@ impl BridgeCoordinator {
 
     pub fn release_pending_by_id(&self, request_id: Option<&str>) -> bool {
         if let Ok(mut guard) = self.inner.lock() {
-            let idx = Self::find_pending_index_locked(&guard, request_id, None, request_id.is_none());
+            let idx = Self::find_pending_index_locked(
+                &guard,
+                request_id,
+                None,
+                None,
+                request_id.is_none(),
+            );
             if let Some(i) = idx {
                 let slot = guard.pending_slots.remove(i);
                 Self::push_history_locked(
@@ -680,7 +885,13 @@ impl BridgeCoordinator {
             Ok(g) => g,
             Err(_) => return false,
         };
-        let idx = Self::find_pending_index_locked(&guard, request_id, None, request_id.is_none());
+        let idx = Self::find_pending_index_locked(
+            &guard,
+            request_id,
+            None,
+            None,
+            request_id.is_none(),
+        );
         if let Some(i) = idx {
             self.resolve_slot_locked(&mut guard, i, instruction, "批准继续", "hook");
             return true;
@@ -689,8 +900,18 @@ impl BridgeCoordinator {
     }
 
     pub fn clear_queued_instruction(&self) {
+        self.clear_queued_instruction_for(None);
+    }
+
+    pub fn clear_queued_instruction_for(&self, workspace: Option<&str>) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.queued_instruction = None;
+            if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+                guard
+                    .queued_instructions
+                    .retain(|q| !q.workspace_name.eq_ignore_ascii_case(ws));
+            } else {
+                guard.queued_instructions.clear();
+            }
         }
     }
 
@@ -723,6 +944,13 @@ impl BridgeCoordinator {
     ) -> DashboardState {
         let guard = self.inner.lock().unwrap();
         let pending_list = Self::pending_snapshots_locked(&guard);
+        let has_secret = !guard.store.config.feishu_app_secret.trim().is_empty();
+        let mut safe_config = guard.store.config.clone();
+        safe_config.feishu_app_secret.clear();
+        let queued_summary = guard
+            .queued_instructions
+            .first()
+            .map(|q| q.instruction.clone());
         DashboardState {
             mode: guard.store.mode,
             ws_state: guard.ws_state.clone(),
@@ -732,13 +960,15 @@ impl BridgeCoordinator {
             pending: pending_list.first().cloned(),
             pending_list,
             ls_connected: guard.ls_endpoint.is_some(),
-            queued_instruction: guard.queued_instruction.clone(),
+            has_feishu_app_secret: has_secret,
+            queued_instruction: queued_summary,
+            queued_list: guard.queued_instructions.clone(),
             total_synced: guard.store.total_synced,
             total_questions: guard.store.total_questions,
             plugin_installed,
             plugin_path,
             hook_exe_path,
-            config: guard.store.config.clone(),
+            config: safe_config,
             history: guard.history.iter().cloned().collect(),
             logs: guard.logs.iter().cloned().collect(),
         }
@@ -751,11 +981,14 @@ impl BridgeCoordinator {
                 return Err("尚未绑定手机会话：请先在安卓飞书找到你的机器人并发送任意消息（如“你好”）完成自动绑定".to_string());
             }
             let pending_desc = Self::pending_desc_locked(&guard);
+            let queued_desc = Self::queued_descriptions_locked(&guard);
+            let workspaces = Self::known_workspaces_locked(&guard);
             let c = build_welcome_card(
                 guard.store.mode,
                 guard.store.config.command_guard,
                 &pending_desc,
-                guard.queued_instruction.as_deref(),
+                &queued_desc,
+                &workspaces,
             );
             (guard.store.bound_chat_id.clone(), c)
         };
@@ -801,7 +1034,7 @@ impl BridgeCoordinator {
                 .unwrap_or(false);
             if !is_subagent {
                 if let Ok(mut guard) = self.inner.lock() {
-                    Self::record_session_locked(
+                    self.record_session_locked(
                         &mut guard,
                         SessionRecord {
                             request_id: String::new(),
@@ -873,7 +1106,6 @@ impl BridgeCoordinator {
             .or_else(|| env_meta.conversation_id.clone())
             .unwrap_or_default();
 
-        // Subagent detection #1: explicit parentConversationId or root != current conversation
         let explicit_parent = payload
             .get("parentConversationId")
             .and_then(|v| v.as_str())
@@ -894,7 +1126,6 @@ impl BridgeCoordinator {
             return json!({});
         }
 
-        // Subagent detection #2 + projectId resolution via GetConversation
         let mut resolved_project_id = env_meta.project_id.clone();
         let mut resolved_env_id: Option<String> = None;
         let ls_opt = self.inner.lock().ok().and_then(|g| g.ls_endpoint.clone());
@@ -934,7 +1165,7 @@ impl BridgeCoordinator {
                 msg.push_str("\n已达到单轮连续远程推进上限，可直接在聊天框输入下阶段计划拉起新会话继续。");
             }
             if let Ok(mut guard) = self.inner.lock() {
-                Self::record_session_locked(
+                self.record_session_locked(
                     &mut guard,
                     SessionRecord {
                         request_id: String::new(),
@@ -978,7 +1209,7 @@ impl BridgeCoordinator {
             let mut guard = self.inner.lock().unwrap();
             guard.last_context = Some(ctx.clone());
             if mode == WorkMode::Remote {
-                if let Some(q) = guard.queued_instruction.take() {
+                if let Some(q) = Self::take_queued_for_workspace_locked(&mut guard, &workspace) {
                     guard.store.total_synced += 1;
                     let _ = guard.store.save(&self.store_path);
                     Self::push_history_locked(&mut guard, &workspace, "Stop", "排队自动继续", &q);
@@ -1002,7 +1233,10 @@ impl BridgeCoordinator {
                 .notifier
                 .send_text(
                     chat_id,
-                    &format!("🚀 当前步骤已完成，自动下发你预设的排队指令：\n「{}」", queued),
+                    &format!(
+                        "🚀 工作区 `{}` 当前步骤已完成，自动下发排队指令：\n「{}」",
+                        workspace, queued
+                    ),
                 )
                 .await;
             return continue_json(&queued);
@@ -1014,7 +1248,7 @@ impl BridgeCoordinator {
         if mode == WorkMode::NotifyOnly {
             {
                 let mut guard = self.inner.lock().unwrap();
-                Self::record_session_locked(
+                self.record_session_locked(
                     &mut guard,
                     SessionRecord {
                         request_id: req_id.clone(),
@@ -1047,6 +1281,7 @@ impl BridgeCoordinator {
                     {
                         s.card_message_id = Some(mid);
                     }
+                    save_persisted_sessions(&self.sessions_path, &guard.recent_sessions);
                 }
                 Self::push_history_locked(
                     &mut guard,
@@ -1065,11 +1300,10 @@ impl BridgeCoordinator {
             return json!({});
         }
 
-        // Remote wait mode — multi-workspace non-overwriting slot
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.inner.lock().unwrap();
-            Self::record_session_locked(
+            self.record_session_locked(
                 &mut guard,
                 SessionRecord {
                     request_id: req_id.clone(),
@@ -1130,6 +1364,7 @@ impl BridgeCoordinator {
                         {
                             sess.card_message_id = Some(msg_id);
                         }
+                        save_persisted_sessions(&self.sessions_path, &guard.recent_sessions);
                     }
                 }
             }
@@ -1342,18 +1577,40 @@ impl BridgeCoordinator {
         chat_id: &str,
         request_id: Option<&str>,
         card_message_id: Option<&str>,
+        workspace_hint: Option<&str>,
         instruction: &str,
     ) -> bool {
-        let (ls_opt, session_opt, mode) = {
+        let (ls_opt, session_opt, mode, configured_model) = {
             let guard = self.inner.lock().unwrap();
-            let sess = Self::find_session_locked(&guard, request_id, card_message_id);
-            (guard.ls_endpoint.clone(), sess, guard.store.mode)
+            let sess = Self::find_session_locked(&guard, request_id, card_message_id, workspace_hint);
+            (
+                guard.ls_endpoint.clone(),
+                sess,
+                guard.store.mode,
+                guard.store.config.continuation_model.clone(),
+            )
         };
+
+        let target_ws_name = workspace_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                session_opt
+                    .as_ref()
+                    .map(|s| s.workspace_name.clone())
+                    .filter(|w| !w.is_empty())
+            })
+            .unwrap_or_default();
 
         let Some(ls) = ls_opt else {
             {
                 let mut guard = self.inner.lock().unwrap();
-                guard.queued_instruction = Some(instruction.to_string());
+                Self::set_queued_instruction_locked(
+                    &mut guard,
+                    target_ws_name.clone(),
+                    instruction.to_string(),
+                );
                 Self::push_log_locked(
                     &mut guard,
                     "WARN",
@@ -1361,15 +1618,20 @@ impl BridgeCoordinator {
                     format!("原任务已结束且未捕获 Antigravity 会话接口，暂存排队指令：{}", instruction),
                 );
             }
+            let ws_label = if target_ws_name.is_empty() {
+                "默认".to_string()
+            } else {
+                target_ws_name
+            };
             let tip = if mode == WorkMode::Remote {
                 format!(
-                    "📌 原任务回合已结束，暂未获取到 Antigravity 本地会话接口凭证，已暂存至【下一步排队队列】：\n「{}」\n请先确保插件已更新为最新版并在电脑端触发一次会话（重启或发一句任意消息），此后任务结束后即可直接从手机拉起新会话执行。",
-                    instruction
+                    "📌 原任务回合已结束，暂未获取到 Antigravity 本地会话接口凭证，已暂存至【{} 排队队列】：\n「{}」\n请先确保插件已更新并在电脑端触发一次会话同步连接，此后任务结束后即可直接从手机拉起新会话执行。",
+                    ws_label, instruction
                 )
             } else {
                 format!(
-                    "📌 原任务回合已结束，暂未获取到 Antigravity 本地会话接口凭证，已暂存指令「{}」。建议发 `/remote` 开启远程值守模式，或在电脑端触发一次新会话以自动同步连接。",
-                    instruction
+                    "📌 原任务回合已结束，暂未获取到 Antigravity 本地会话接口凭证，已暂存指令「{}」（工作区：{}）。建议发 `/remote` 开启远程值守模式，或在电脑端触发一次新会话以自动同步连接。",
+                    instruction, ws_label
                 )
             };
             if !chat_id.is_empty() {
@@ -1393,15 +1655,23 @@ impl BridgeCoordinator {
             }
         }
 
-        let ws_name = session_opt
-            .as_ref()
-            .map(|s| s.workspace_name.clone())
-            .filter(|w| !w.is_empty())
-            .unwrap_or_else(|| "默认工作区".to_string());
-        let model = session_opt
-            .as_ref()
-            .map(|s| s.model_name.clone())
-            .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("auto"));
+        let ws_name = if target_ws_name.is_empty() {
+            "默认工作区".to_string()
+        } else {
+            target_ws_name
+        };
+
+        let cfg_m = configured_model.trim();
+        let model = if cfg_m.eq_ignore_ascii_case("follow") || cfg_m.is_empty() {
+            session_opt
+                .as_ref()
+                .map(|s| s.model_name.clone())
+                .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("auto"))
+        } else if cfg_m.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(cfg_m.to_string())
+        };
 
         let short_preview: String = instruction.trim().chars().take(28).collect();
         let title = format!("[飞书续接] {}: {}", ws_name, short_preview);
@@ -1459,7 +1729,11 @@ impl BridgeCoordinator {
             }
             Err(err) => {
                 if let Ok(mut guard) = self.inner.lock() {
-                    guard.queued_instruction = Some(instruction.to_string());
+                    Self::set_queued_instruction_locked(
+                        &mut guard,
+                        ws_name.clone(),
+                        instruction.to_string(),
+                    );
                     Self::push_log_locked(
                         &mut guard,
                         "ERROR",
@@ -1473,8 +1747,8 @@ impl BridgeCoordinator {
                         .send_text(
                             chat_id,
                             &format!(
-                                "⚠️ 自动拉起新会话失败（{}），已暂存指令至排队队列：「{}」",
-                                err, instruction
+                                "⚠️ 自动拉起新会话失败（{}），已暂存指令至【{} 排队队列】：「{}」",
+                                err, ws_name, instruction
                             ),
                         )
                         .await;
@@ -1549,11 +1823,14 @@ impl BridgeCoordinator {
                                 format!("配对成功，已绑定手机会话 {}", chat_id),
                             );
                             let p_desc = Self::pending_desc_locked(&guard);
+                            let q_desc = Self::queued_descriptions_locked(&guard);
+                            let workspaces = Self::known_workspaces_locked(&guard);
                             let card = build_welcome_card(
                                 guard.store.mode,
                                 guard.store.config.command_guard,
                                 &p_desc,
-                                guard.queued_instruction.as_deref(),
+                                &q_desc,
+                                &workspaces,
                             );
                             AuthOutcome::WelcomeBind(card)
                         } else {
@@ -1573,11 +1850,14 @@ impl BridgeCoordinator {
                         format!("首次发消息自动绑定手机会话 {}", chat_id),
                     );
                     let p_desc = Self::pending_desc_locked(&guard);
+                    let q_desc = Self::queued_descriptions_locked(&guard);
+                    let workspaces = Self::known_workspaces_locked(&guard);
                     let card = build_welcome_card(
                         guard.store.mode,
                         guard.store.config.command_guard,
                         &p_desc,
-                        guard.queued_instruction.as_deref(),
+                        &q_desc,
+                        &workspaces,
                     );
                     AuthOutcome::WelcomeBind(card)
                 }
@@ -1628,14 +1908,57 @@ impl BridgeCoordinator {
             let card = {
                 let guard = self.inner.lock().unwrap();
                 let p_desc = Self::pending_desc_locked(&guard);
+                let q_desc = Self::queued_descriptions_locked(&guard);
+                let workspaces = Self::known_workspaces_locked(&guard);
                 build_welcome_card(
                     guard.store.mode,
                     guard.store.config.command_guard,
                     &p_desc,
-                    guard.queued_instruction.as_deref(),
+                    &q_desc,
+                    &workspaces,
                 )
             };
             let _ = self.notifier.send_card(chat_id, &card).await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/list" | "列表" | "任务列表") {
+            let summary = {
+                let guard = self.inner.lock().unwrap();
+                let mut lines = vec!["📋 当前工作区与任务状态：".to_string()];
+                if guard.pending_slots.is_empty() {
+                    lines.push("- 挂起等待中：无".to_string());
+                } else {
+                    lines.push("- 挂起等待中：".to_string());
+                    for (i, p) in guard.pending_slots.iter().rev().enumerate() {
+                        lines.push(format!(
+                            "  {}. `{}` ({}, 已等 {}s)",
+                            i + 1,
+                            p.workspace_name,
+                            p.kind,
+                            p.created_at.elapsed().as_secs()
+                        ));
+                    }
+                }
+                if !guard.queued_instructions.is_empty() {
+                    lines.push("- 排队指令：".to_string());
+                    for q in &guard.queued_instructions {
+                        let target = if q.workspace_name.is_empty() {
+                            "任意工作区"
+                        } else {
+                            q.workspace_name.as_str()
+                        };
+                        lines.push(format!("  - `[{}]` {}", target, q.instruction));
+                    }
+                }
+                let known = Self::known_workspaces_locked(&guard);
+                if !known.is_empty() {
+                    lines.push(format!("- 最近工作区：{}", known.join("、")));
+                }
+                lines.push("💡 可直接在对应卡片输入框提交，或发 `@工作区名 下阶段计划` 定向执行。".to_string());
+                lines.join("\n")
+            };
+            let _ = self.notifier.send_text(chat_id, &summary).await;
             return;
         }
 
@@ -1680,7 +2003,7 @@ impl BridgeCoordinator {
             self.clear_queued_instruction();
             let _ = self
                 .notifier
-                .send_text(chat_id, "🗑️ 已清空排队中的下一步指令。")
+                .send_text(chat_id, "🗑️ 已清空全部排队中的下一步指令。")
                 .await;
             return;
         }
@@ -1719,33 +2042,77 @@ impl BridgeCoordinator {
             return;
         }
 
+        let clean_parent = parent_id.map(str::trim).filter(|s| !s.is_empty());
+
         let explicit_queue = cleaned
             .strip_prefix("/queue ")
             .or_else(|| cleaned.strip_prefix("排队 "))
             .map(|s| s.trim());
 
-        if let Some(q_text) = explicit_queue {
-            if !q_text.is_empty() {
-                let mode = {
+        if let Some(q_raw) = explicit_queue {
+            if !q_raw.is_empty() {
+                let (target_ws, q_instr, mode) = {
                     let mut guard = self.inner.lock().unwrap();
-                    guard.queued_instruction = Some(q_text.to_string());
+                    let parent_ws = clean_parent
+                        .and_then(|pid| {
+                            Self::find_session_locked(&guard, None, Some(pid), None)
+                                .map(|s| s.workspace_name)
+                        })
+                        .filter(|w| !w.is_empty() && w != "默认工作区");
+
+                    let (ws_name, instr) = if let Some(pws) = parent_ws {
+                        (pws, q_raw.to_string())
+                    } else if let Some(sp) = q_raw.find(char::is_whitespace) {
+                        let first = q_raw[..sp].trim();
+                        let rest = q_raw[sp..].trim();
+                        if !rest.is_empty() && is_workspace_token(first) {
+                            (first.to_string(), rest.to_string())
+                        } else {
+                            let latest_ws = guard
+                                .recent_sessions
+                                .front()
+                                .map(|s| s.workspace_name.clone())
+                                .filter(|w| !w.is_empty() && w != "默认工作区")
+                                .unwrap_or_default();
+                            (latest_ws, q_raw.to_string())
+                        }
+                    } else {
+                        let latest_ws = guard
+                            .recent_sessions
+                            .front()
+                            .map(|s| s.workspace_name.clone())
+                            .filter(|w| !w.is_empty() && w != "默认工作区")
+                            .unwrap_or_default();
+                        (latest_ws, q_raw.to_string())
+                    };
+
+                    Self::set_queued_instruction_locked(&mut guard, ws_name.clone(), instr.clone());
                     Self::push_log_locked(
                         &mut guard,
                         "INFO",
                         "feishu",
-                        format!("手动存入下一步排队指令：{}", q_text),
+                        format!(
+                            "手动存入下一步排队指令 [{}]：{}",
+                            if ws_name.is_empty() { "任意" } else { &ws_name },
+                            instr
+                        ),
                     );
-                    guard.store.mode
+                    (ws_name, instr, guard.store.mode)
+                };
+                let scope_lbl = if target_ws.is_empty() {
+                    "任意工作区".to_string()
+                } else {
+                    format!("工作区 `{}`", target_ws)
                 };
                 let reply = if mode == WorkMode::Remote {
                     format!(
-                        "📌 已加入【下一步指令队列】：\n「{}」\n待电脑当前步骤一结束将自动下发执行（发 `/clear` 可取消）。",
-                        q_text
+                        "📌 已加入【{} 下一步指令队列】：\n「{}」\n待该工作区当前步骤一结束将自动下发执行（发 `/clear` 可取消）。",
+                        scope_lbl, q_instr
                     )
                 } else {
                     format!(
-                        "📌 已暂存指令「{}」，但当前处于非值守模式，如需自动接力请发送 `/remote`。",
-                        q_text
+                        "📌 已暂存指令至 {}：「{}」，但当前处于非值守模式，如需自动接力请发送 `/remote`。",
+                        scope_lbl, q_instr
                     )
                 };
                 let _ = self.notifier.send_text(chat_id, &reply).await;
@@ -1753,68 +2120,150 @@ impl BridgeCoordinator {
             }
         }
 
-        let effective = cleaned;
-        let clean_parent = parent_id.map(str::trim).filter(|s| !s.is_empty());
-
-        // 1. Check whether user explicitly quoted a known card message
-        let (quoted_known_session, resolved_info) = {
-            let mut guard = self.inner.lock().unwrap();
-            let quoted_is_known = clean_parent
-                .map(|pid| {
-                    guard
-                        .pending_slots
-                        .iter()
-                        .any(|p| p.card_message_id.as_deref() == Some(pid))
-                        || guard
-                            .recent_sessions
-                            .iter()
-                            .any(|s| s.card_message_id.as_deref() == Some(pid))
-                })
-                .unwrap_or(false);
-
-            let idx = if quoted_is_known {
-                Self::find_pending_index_locked(&guard, None, clean_parent, false)
-            } else {
-                Self::find_pending_index_locked(&guard, None, None, true)
-            };
-
-            let info = idx.map(|i| {
-                self.resolve_slot_locked(&mut guard, i, effective, "批准继续", "feishu")
-            });
-            (quoted_is_known, info)
+        // Check `@workspace_name <instruction>` explicit routing
+        let (explicit_ws, effective) = match parse_at_workspace_prefix(cleaned) {
+            Some((ws, body)) => (Some(ws), body),
+            None => (None, cleaned.to_string()),
         };
 
-        if let Some(info) = resolved_info {
-            let preview: String = effective.chars().take(70).collect();
-            let _ = self
-                .notifier
-                .send_text(
-                    chat_id,
-                    &format!(
-                        "⚡ 已传回工作区 `{}` 继续执行（{}）：「{}」",
-                        info.workspace_name, info.kind, preview
-                    ),
-                )
-                .await;
-            return;
+        // 1. Resolve matching pending slot (with multi-workspace ambiguity guard)
+        enum PendingMatch {
+            Resolved(ResolvedSlotInfo),
+            Ambiguous(Vec<String>),
+            QuotedCompleted,
+            ExplicitWorkspaceCompleted(String),
+            NonePending,
         }
 
-        // 2. If user quoted a completed card -> directly launch continuation for THAT card
-        if quoted_known_session {
-            self.launch_continuation_conversation(chat_id, None, clean_parent, effective)
-                .await;
-            return;
+        let match_outcome = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(ref ws) = explicit_ws {
+                if let Some(idx) =
+                    Self::find_pending_index_locked(&guard, None, None, Some(ws), false)
+                {
+                    PendingMatch::Resolved(self.resolve_slot_locked(
+                        &mut guard,
+                        idx,
+                        &effective,
+                        "批准继续",
+                        "feishu",
+                    ))
+                } else {
+                    PendingMatch::ExplicitWorkspaceCompleted(ws.clone())
+                }
+            } else {
+                let quoted_is_known = clean_parent
+                    .map(|pid| {
+                        guard
+                            .pending_slots
+                            .iter()
+                            .any(|p| p.card_message_id.as_deref() == Some(pid))
+                            || guard
+                                .recent_sessions
+                                .iter()
+                                .any(|s| s.card_message_id.as_deref() == Some(pid))
+                    })
+                    .unwrap_or(false);
+
+                if quoted_is_known {
+                    if let Some(idx) =
+                        Self::find_pending_index_locked(&guard, None, clean_parent, None, false)
+                    {
+                        PendingMatch::Resolved(self.resolve_slot_locked(
+                            &mut guard,
+                            idx,
+                            &effective,
+                            "批准继续",
+                            "feishu",
+                        ))
+                    } else {
+                        PendingMatch::QuotedCompleted
+                    }
+                } else if guard.pending_slots.len() > 1 {
+                    let names = guard
+                        .pending_slots
+                        .iter()
+                        .rev()
+                        .map(|p| p.workspace_name.clone())
+                        .collect();
+                    PendingMatch::Ambiguous(names)
+                } else if let Some(idx) =
+                    Self::find_pending_index_locked(&guard, None, None, None, true)
+                {
+                    PendingMatch::Resolved(self.resolve_slot_locked(
+                        &mut guard,
+                        idx,
+                        &effective,
+                        "批准继续",
+                        "feishu",
+                    ))
+                } else {
+                    PendingMatch::NonePending
+                }
+            }
+        };
+
+        match match_outcome {
+            PendingMatch::Resolved(info) => {
+                let preview: String = effective.chars().take(70).collect();
+                let _ = self
+                    .notifier
+                    .send_text(
+                        chat_id,
+                        &format!(
+                            "⚡ 已传回工作区 `{}` 继续执行（{}）：「{}」",
+                            info.workspace_name, info.kind, preview
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            PendingMatch::Ambiguous(names) => {
+                let list_text = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| format!("{}. `{}`", i + 1, n))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let example_ws = names.first().map(String::as_str).unwrap_or("工作区名");
+                let _ = self
+                    .notifier
+                    .send_text(
+                        chat_id,
+                        &format!(
+                            "⚠️ 当前有多个工作区正在同时等待指令：\n{}\n\n为避免发错工作区，请使用以下任一方式指定目标：\n1. 直接在对应任务卡片的输入框提交\n2. 长按引用对应卡片后回复\n3. 发送 `@{}` 加空格与指令（例如：`@{} {}`）",
+                            list_text,
+                            example_ws,
+                            example_ws,
+                            effective.chars().take(30).collect::<String>()
+                        ),
+                    )
+                    .await;
+                return;
+            }
+            PendingMatch::QuotedCompleted => {
+                self.launch_continuation_conversation(chat_id, None, clean_parent, None, &effective)
+                    .await;
+                return;
+            }
+            PendingMatch::ExplicitWorkspaceCompleted(ws) => {
+                self.launch_continuation_conversation(chat_id, None, None, Some(&ws), &effective)
+                    .await;
+                return;
+            }
+            PendingMatch::NonePending => {}
         }
 
-        // 3. No active pending slot: check if latest conversation is currently RUNNING or IDLE
-        let (ls_opt, latest_conv_id, mode) = {
+        // 2. No active pending slot: check if latest conversation is currently RUNNING or IDLE
+        let (ls_opt, latest_conv_id, latest_ws, mode) = {
             let guard = self.inner.lock().unwrap();
+            let front = guard.recent_sessions.front();
             (
                 guard.ls_endpoint.clone(),
-                guard
-                    .recent_sessions
-                    .front()
-                    .map(|s| s.conversation_id.clone())
+                front.map(|s| s.conversation_id.clone()).unwrap_or_default(),
+                front
+                    .map(|s| s.workspace_name.clone())
+                    .filter(|w| !w.is_empty() && w != "默认工作区")
                     .unwrap_or_default(),
                 guard.store.mode,
             )
@@ -1831,33 +2280,46 @@ impl BridgeCoordinator {
             };
 
             if !is_running {
-                self.launch_continuation_conversation(chat_id, None, None, effective)
+                self.launch_continuation_conversation(chat_id, None, None, None, &effective)
                     .await;
                 return;
             }
         }
 
-        // 4. AI is still running (or no LS endpoint captured yet) -> queue for next Stop hook
+        // 3. AI is still running (or no LS endpoint captured yet) -> queue scoped to latest workspace
         {
             let mut guard = self.inner.lock().unwrap();
-            guard.queued_instruction = Some(effective.to_string());
+            Self::set_queued_instruction_locked(&mut guard, latest_ws.clone(), effective.clone());
             Self::push_log_locked(
                 &mut guard,
                 "INFO",
                 "feishu",
-                format!("已存入下一步排队指令：{}", effective),
+                format!(
+                    "已存入下一步排队指令 [{}]：{}",
+                    if latest_ws.is_empty() {
+                        "任意"
+                    } else {
+                        &latest_ws
+                    },
+                    effective
+                ),
             );
         }
 
+        let scope = if latest_ws.is_empty() {
+            "下一步指令队列".to_string()
+        } else {
+            format!("工作区 `{}` 的下一步指令队列", latest_ws)
+        };
         let reply = if mode == WorkMode::Remote {
             format!(
-                "📌 检测到电脑端任务正在执行中，已加入【下一步指令队列】：\n「{}」\n当前步骤一结束将自动下发执行（发 `/clear` 可取消）。",
-                effective
+                "📌 检测到电脑端任务正在执行中，已加入【{}】：\n「{}」\n当前步骤一结束将自动下发执行（发 `/clear` 可取消）。",
+                scope, effective
             )
         } else {
             format!(
-                "📌 已暂存指令「{}」，但当前处于非值守模式（如需自动接力请发 `/remote`）。",
-                effective
+                "📌 已暂存指令至【{}】：「{}」，但当前处于非值守模式（如需自动接力请发 `/remote`）。",
+                scope, effective
             )
         };
         let _ = self.notifier.send_text(chat_id, &reply).await;
@@ -1872,7 +2334,7 @@ impl BridgeCoordinator {
     ) {
         let ctx = self.inner.lock().ok().and_then(|g| {
             if request_id.is_some() || card_message_id.is_some() {
-                Self::find_session_locked(&g, request_id, card_message_id)
+                Self::find_session_locked(&g, request_id, card_message_id, None)
                     .map(|s| s.turn_context)
                     .or_else(|| g.last_context.clone())
             } else {
@@ -1889,7 +2351,11 @@ impl BridgeCoordinator {
 
         if artifacts_only && !ctx.artifacts.is_empty() {
             for art in ctx.artifacts.iter().take(2) {
-                for (i, part) in chunk_chars(&art.content, 3000).into_iter().enumerate() {
+                let content = art.load_content();
+                if content.is_empty() {
+                    continue;
+                }
+                for (i, part) in chunk_chars(&content, 3000).into_iter().enumerate() {
                     let title = if i == 0 {
                         format!("📋 【{}】\n", art.name)
                     } else {
@@ -1931,15 +2397,24 @@ impl BridgeCoordinator {
     }
 
     /// Synchronous <1ms card callback handler satisfying Feishu's strict 3-second callback SLA.
-    /// Supports both legacy callback buttons and Card JSON 2.0 `form` submissions (`form_value`).
+    /// Supports event_id idempotency, Card JSON 2.0 `form_value` + `select_static`, and in-place card updates.
     pub fn handle_card_event(self: &Arc<Self>, ev: CardActionEvent) -> Value {
         let bound_chat_id = {
-            let guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap();
             if !guard.store.bound_open_id.is_empty()
                 && !ev.open_id.is_empty()
                 && guard.store.bound_open_id != ev.open_id
             {
                 return json!({"toast": {"type": "error", "content": "无权操作：该电脑已绑定其他飞书账号"}});
+            }
+            if !ev.event_id.trim().is_empty() {
+                if guard.seen_card_events.iter().any(|e| e == &ev.event_id) {
+                    return json!({"toast": {"type": "info", "content": "该操作已处理，请勿重复提交"}});
+                }
+                guard.seen_card_events.push_back(ev.event_id.clone());
+                while guard.seen_card_events.len() > 500 {
+                    guard.seen_card_events.pop_front();
+                }
             }
             if !ev.chat_id.is_empty() {
                 ev.chat_id.clone()
@@ -1955,7 +2430,6 @@ impl BridgeCoordinator {
             .unwrap_or("");
         let action_name = ev.action_name.trim();
 
-        // Check form submission first (Stop card next_plan, AskQuestion custom_answer, Welcome quick plan)
         let form_text = ev
             .form_value
             .get("next_plan")
@@ -1971,6 +2445,14 @@ impl BridgeCoordinator {
                     Some(iv)
                 }
             })
+            .map(str::to_string);
+
+        let selected_workspace = ev
+            .form_value
+            .get("target_workspace")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string);
 
         let is_form_submit = action_name.starts_with("submit_plan_")
@@ -2007,27 +2489,41 @@ impl BridgeCoordinator {
             } else {
                 Some(ev.open_message_id.trim().to_string())
             };
-            let allow_fallback = action_name == "submit_new_task";
+            let is_welcome_form = action_name == "submit_new_task";
+            let allow_fallback = is_welcome_form && selected_workspace.is_none();
 
-            let (resolved, has_ls) = {
+            let (resolved, has_ls, session_ws) = {
                 let mut guard = self.inner.lock().unwrap();
                 let idx = Self::find_pending_index_locked(
                     &guard,
                     req_id.as_deref(),
                     msg_id.as_deref(),
+                    selected_workspace.as_deref(),
                     allow_fallback,
                 );
                 let resolved = idx.map(|i| {
                     self.resolve_slot_locked(&mut guard, i, &instruction, "卡片输入继续", "feishu")
                 });
-                (resolved, guard.ls_endpoint.is_some())
+                let sess_ws = selected_workspace
+                    .clone()
+                    .or_else(|| {
+                        Self::find_session_locked(
+                            &guard,
+                            req_id.as_deref(),
+                            msg_id.as_deref(),
+                            selected_workspace.as_deref(),
+                        )
+                        .map(|s| s.workspace_name)
+                    })
+                    .unwrap_or_else(|| "默认工作区".to_string());
+                (resolved, guard.ls_endpoint.is_some(), sess_ws)
             };
 
             if let Some(info) = resolved {
                 if !bound_chat_id.is_empty() {
                     let this = Arc::clone(self);
                     let chat = bound_chat_id;
-                    let ws = info.workspace_name;
+                    let ws = info.workspace_name.clone();
                     let preview: String = instruction.chars().take(80).collect();
                     tokio::spawn(async move {
                         let _ = this
@@ -2039,24 +2535,57 @@ impl BridgeCoordinator {
                             .await;
                     });
                 }
-                return json!({"toast": {"type": "success", "content": "已提交！电脑正在按你的计划继续执行"}});
+                if is_welcome_form {
+                    return json!({"toast": {"type": "success", "content": "已提交！电脑正在按你的计划继续执行"}});
+                }
+                let updated = build_resolved_card(
+                    "✅ 已提交下阶段计划并继续执行",
+                    "green",
+                    &info.workspace_name,
+                    "已回传原会话继续执行",
+                    &instruction,
+                    Some("电脑端执行完成后将推送最新进展卡片"),
+                );
+                return callback_toast_with_card(
+                    "success",
+                    "已提交！电脑正在按你的计划继续执行",
+                    updated,
+                );
             }
 
             // Task already ended -> spawn async continuation conversation launcher!
             let this = Arc::clone(self);
             let chat = bound_chat_id;
+            let instr_clone = instruction.clone();
+            let ws_hint = selected_workspace.clone();
             tokio::spawn(async move {
                 this.launch_continuation_conversation(
                     &chat,
                     req_id.as_deref(),
                     msg_id.as_deref(),
-                    &instruction,
+                    ws_hint.as_deref(),
+                    &instr_clone,
                 )
                 .await;
             });
 
             if has_ls {
-                return json!({"toast": {"type": "success", "content": "原回合已结束，正在为你拉起新会话执行下阶段计划"}});
+                if is_welcome_form {
+                    return json!({"toast": {"type": "success", "content": "正在为你拉起新会话执行下阶段计划"}});
+                }
+                let updated = build_resolved_card(
+                    "🚀 已拉起新会话执行下阶段计划",
+                    "turquoise",
+                    &session_ws,
+                    "原回合已结束，正在自动新建 Antigravity 会话续接",
+                    &instruction,
+                    Some("新会话启动并完成当前步后会推送最新卡片"),
+                );
+                return callback_toast_with_card(
+                    "success",
+                    "原回合已结束，正在为你拉起新会话执行下阶段计划",
+                    updated,
+                );
             }
             return json!({"toast": {"type": "info", "content": "原回合已结束，已暂存指令（详见聊天框说明）"}});
         }
@@ -2100,9 +2629,13 @@ impl BridgeCoordinator {
 
         let mut guard = self.inner.lock().unwrap();
         let allow_latest = req_id.is_none() && msg_id.is_none();
-        let Some(idx) =
-            Self::find_pending_index_locked(&guard, req_id.as_deref(), msg_id.as_deref(), allow_latest)
-        else {
+        let Some(idx) = Self::find_pending_index_locked(
+            &guard,
+            req_id.as_deref(),
+            msg_id.as_deref(),
+            None,
+            allow_latest,
+        ) else {
             return json!({"toast": {"type": "warning", "content": "该任务回合已结束，可在上方输入框填写下阶段计划直接拉起新会话"}});
         };
 
@@ -2124,10 +2657,19 @@ impl BridgeCoordinator {
                     "feishu",
                     format!("手机点击卡片批准继续 ({})", slot.workspace_name),
                 );
+                let ws_name = slot.workspace_name;
                 let _ = slot
                     .tx
                     .send(continue_json("批准当前方案/结果，请继续执行下一步计划。"));
-                json!({"toast": {"type": "success", "content": "已批准！电脑正在继续执行下一步"}})
+                let updated = build_resolved_card(
+                    "✅ 已批准并继续执行下一步",
+                    "green",
+                    &ws_name,
+                    "已批准原计划继续推进",
+                    "批准当前方案/结果，请继续执行下一步计划。",
+                    Some("电脑端执行完成后将推送下一步卡片"),
+                );
+                callback_toast_with_card("success", "已批准！电脑正在继续执行下一步", updated)
             }
             "stop_turn" => {
                 let slot = guard.pending_slots.remove(idx);
@@ -2138,16 +2680,34 @@ impl BridgeCoordinator {
                     "结束本轮",
                     "手机点击本轮结束",
                 );
+                let ws_name = slot.workspace_name;
                 let _ = slot.tx.send(json!({}));
-                json!({"toast": {"type": "info", "content": "已结束本轮等待，停留在当前步骤"}})
+                let updated = build_resolved_card(
+                    "⏸️ 本轮任务已结束",
+                    "grey",
+                    &ws_name,
+                    "已结束等待，停留在当前步骤",
+                    "",
+                    Some("如需开启下阶段任务，直接在聊天框打字或引用本卡片回复即可拉起新会话"),
+                );
+                callback_toast_with_card("info", "已结束本轮等待，停留在当前步骤", updated)
             }
             "switch_pc" => {
+                let ws_name = guard.pending_slots[idx].workspace_name.clone();
                 guard.store.mode = WorkMode::Paused;
                 let _ = guard.store.save(&self.store_path);
                 for slot in guard.pending_slots.drain(..) {
                     let _ = slot.tx.send(json!({}));
                 }
-                json!({"toast": {"type": "info", "content": "已释放并切回电脑前模式"}})
+                let updated = build_resolved_card(
+                    "💻 已切回电脑前模式",
+                    "grey",
+                    &ws_name,
+                    "已释放挂起任务并暂停推送",
+                    "",
+                    Some("离开电脑时发 `/remote` 即可恢复远程值守"),
+                );
+                callback_toast_with_card("info", "已释放并切回电脑前模式", updated)
             }
             "answer_option" => {
                 let ans = ev
@@ -2165,8 +2725,17 @@ impl BridgeCoordinator {
                     "手机已回答",
                     ans,
                 );
+                let ws_name = slot.workspace_name;
                 let _ = slot.tx.send(answer_question_json(ans));
-                json!({"toast": {"type": "success", "content": "已提交选择！电脑继续执行中"}})
+                let updated = build_resolved_card(
+                    "✅ 已提交问题回答",
+                    "green",
+                    &ws_name,
+                    "已将你的选择传回电脑继续执行",
+                    ans,
+                    None,
+                );
+                callback_toast_with_card("success", "已提交选择！电脑继续执行中", updated)
             }
             "approve_cmd" => {
                 let slot = guard.pending_slots.remove(idx);
@@ -2177,8 +2746,18 @@ impl BridgeCoordinator {
                     "允许执行",
                     &slot.summary,
                 );
+                let ws_name = slot.workspace_name;
+                let summary = slot.summary;
                 let _ = slot.tx.send(json!({"decision": "allow"}));
-                json!({"toast": {"type": "success", "content": "已允许电脑执行该命令"}})
+                let updated = build_resolved_card(
+                    "✅ 已允许执行终端命令",
+                    "green",
+                    &ws_name,
+                    "审批通过",
+                    &summary,
+                    None,
+                );
+                callback_toast_with_card("success", "已允许电脑执行该命令", updated)
             }
             "deny_cmd" => {
                 let slot = guard.pending_slots.remove(idx);
@@ -2189,10 +2768,20 @@ impl BridgeCoordinator {
                     "拒绝执行",
                     &slot.summary,
                 );
+                let ws_name = slot.workspace_name;
+                let summary = slot.summary;
                 let _ = slot.tx.send(
                     json!({"decision": "deny", "reason": "用户在手机飞书拒绝执行该终端命令。"}),
                 );
-                json!({"toast": {"type": "warning", "content": "已拒绝该命令执行"}})
+                let updated = build_resolved_card(
+                    "❌ 已拒绝执行终端命令",
+                    "red",
+                    &ws_name,
+                    "审批拒绝",
+                    &summary,
+                    None,
+                );
+                callback_toast_with_card("warning", "已拒绝该命令执行", updated)
             }
             _ => json!({"toast": {"type": "info", "content": "操作已收到"}}),
         }
