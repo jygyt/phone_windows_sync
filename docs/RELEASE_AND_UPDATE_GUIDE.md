@@ -1,5 +1,7 @@
 # Feishu Sync Admin 发版与在线自动更新手册
 
+> 文档导航：[README](../README.md) · [部署文档](./DEPLOYMENT_GUIDE.md) · [系统说明文档](./SYSTEM_OVERVIEW.md) · [使用说明（含截图）](./USER_GUIDE.md) · **更新与发版手册**
+
 本手册面向 **项目维护者（发版/灰度/回滚）** 与 **桌面端用户（在线升级/排障）**，完整记录如何基于 `jygyt_web` 通用更新平台完成 Windows 桌面端的打包、发布、灰度验证、正式晋升与客户端自动更新。
 
 ---
