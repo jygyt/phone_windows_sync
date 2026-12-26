@@ -524,7 +524,10 @@ async fn multi_workspace_pending_slots_do_not_overwrite_and_route_by_form_and_qu
     assert_eq!(toast["card"]["type"], "raw");
     assert_eq!(toast["card"]["data"]["schema"], "2.0");
 
-    let res_a = h1.await.unwrap();
+    let res_a = tokio::time::timeout(Duration::from_secs(3), h1)
+        .await
+        .expect("rust_wvp hook must resolve immediately via sticky @workspace")
+        .unwrap();
     assert_eq!(res_a["decision"], "continue");
     assert!(res_a["reason"]
         .as_str()
@@ -2005,6 +2008,125 @@ async fn feishu_http_notifier_retries_on_http_429_rate_limit() {
     let msg_id = notifier.send_text("oc_chat", "限流重试").await.unwrap();
     assert_eq!(msg_id, "om_429_ok");
     assert_eq!(send_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn ls_endpoint_persists_encrypted_across_restart() {
+    let dir = tempdir().unwrap();
+    let store_path = dir.path().join("config.json");
+    {
+        let notifier = Arc::new(MockNotifier::default());
+        let coord1 = Arc::new(BridgeCoordinator::new(store_path.clone(), notifier));
+        coord1.register_ls_context(
+            LsEndpoint {
+                address: "localhost:62387".to_string(),
+                csrf_token: "csrf_persist_secret_abc".to_string(),
+            },
+            Some("proj_p1".to_string()),
+            Some("phone_windows_sync".to_string()),
+            None,
+            None,
+        );
+    }
+
+    let ls_file = dir.path().join("ls_state.json");
+    assert!(ls_file.is_file(), "ls_state.json must be persisted");
+    #[cfg(windows)]
+    {
+        let raw = fs::read_to_string(&ls_file).unwrap();
+        assert!(!raw.contains("csrf_persist_secret_abc"), "csrf_token must be DPAPI encrypted on disk");
+        assert!(raw.contains("dpapi:"));
+    }
+
+    let notifier2 = Arc::new(MockNotifier::default());
+    let coord2 = Arc::new(BridgeCoordinator::new(store_path, notifier2));
+    assert!(
+        coord2.dashboard_state(true, "".into(), "".into()).ls_connected,
+        "restarted coordinator must retain persisted ls_endpoint"
+    );
+}
+
+#[tokio::test]
+async fn sticky_at_workspace_routes_followup_screenshot_when_multiple_workspaces_pending() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+
+    let c1 = coord.clone();
+    let h1 = tokio::spawn(async move {
+        c1.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_sticky_a",
+            "workspacePaths": ["c:/work/rust_wvp"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))
+        .await
+    });
+    let c2 = coord.clone();
+    let h2 = tokio::spawn(async move {
+        c2.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_sticky_b",
+            "workspacePaths": ["c:/work/yz_easy_iot"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))
+        .await
+    });
+    for _ in 0..50 {
+        if coord.snapshot().pending_list.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Send bare `@rust_wvp` to lock target for next screenshot
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "@rust_wvp", "m_lock_ws")
+        .await;
+    assert_eq!(coord.snapshot().pending_list.len(), 2);
+
+    // Next message is a bare screenshot -> routes cleanly to rust_wvp!
+    coord
+        .handle_feishu_image("ou_owner", "oc_owner", "om_sticky_img", "img_k1", None, None)
+        .await;
+
+    let res_a = tokio::time::timeout(Duration::from_secs(3), h1)
+        .await
+        .expect("rust_wvp hook must resolve immediately via sticky @workspace")
+        .unwrap();
+    assert_eq!(res_a["decision"], "continue");
+    assert!(res_a["reason"].as_str().unwrap().contains("read_file"));
+    assert_eq!(coord.snapshot().pending_list.len(), 1);
+    assert_eq!(coord.snapshot().pending_list[0].workspace_name, "yz_easy_iot");
+
+    coord.release_pending();
+    let _ = h2.await;
+}
+
+#[test]
+fn stop_card_separates_metadata_lines_with_double_newlines_for_android_feishu() {
+    let card = build_stop_card(
+        "req_fmt_1",
+        "phone_windows_sync",
+        "验证换行",
+        "摘要正文",
+        &["plan.md".to_string()],
+        true,
+    );
+    let md = card["body"]["elements"][0]["content"].as_str().unwrap();
+    assert!(
+        md.contains("**工作区**：`phone_windows_sync`\n\n**当前任务**：验证换行"),
+        "Feishu Card 2.0 markdown requires double newlines between metadata lines, got:\n{}",
+        md
+    );
 }
 
 #[test]

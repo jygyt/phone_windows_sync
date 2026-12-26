@@ -110,7 +110,7 @@ pub fn build_welcome_card(
     };
 
     let md = format!(
-        "**当前模式**：{}\n**命令审批**：{}\n**当前挂起任务**：{}\n**排队下一步指令**：{}\n\n**手机交互方式**：\n- 在任务卡片输入框填写下阶段计划并点提交（支持多工作区互不干扰）\n- 在聊天框直接打字、**发截图给 AI 看图**、长按引用卡片回复，或发 `@工作区名 指令`\n- 常用口令：`/status` 状态 | `/running` 实时进度 | `/cancel [工作区]` 远程刹停 | `/list` 工作区列表 | `/plan` 计划全文 | `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 电脑前",
+        "**当前模式**：{}\n\n**命令审批**：{}\n\n**当前挂起任务**：{}\n\n**排队下一步指令**：{}\n\n**手机交互方式**：\n- 在任务卡片输入框填写下阶段计划并点提交（支持多工作区互不干扰）\n- 在聊天框直接打字、**发截图给 AI 看图**、长按引用卡片回复，或发 `@工作区名 指令`（也可先单发 `@工作区名` 锁定下一张截图目标）\n- 常用口令：`/status` 状态 | `/running` 实时进度 | `/cancel [工作区]` 远程刹停 | `/list` 工作区列表 | `/plan` 计划全文 | `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 电脑前",
         mode.label(),
         guard_text,
         pending_desc,
@@ -180,10 +180,10 @@ pub fn build_stop_card(
             .join("、");
         sections.push(format!("**相关文档/计划**：{}", joined));
     }
-    sections.push(format!("---\n**AI 最新进展 / 计划输出**：\n{}", resp_preview));
+    sections.push(format!("---\n\n**AI 最新进展 / 计划输出**：\n\n{}", resp_preview));
 
     let mut elements = vec![
-        json!({ "tag": "markdown", "content": sections.join("\n") }),
+        json!({ "tag": "markdown", "content": sections.join("\n\n") }),
         json!({ "tag": "hr" }),
     ];
 
@@ -237,6 +237,10 @@ pub fn build_stop_card(
             "🚀 按以上计划继续执行",
             None,
         ));
+        elements.push(json!({
+            "tag": "markdown",
+            "content": "💡 仅通知模式拉起新会话需已同步本地会话接口；切换为「远程值守模式」可直接挂起无缝续接。"
+        }));
         elements.push(json!({ "tag": "hr" }));
         if truncated || !artifact_names.is_empty() {
             elements.push(callback_button(
@@ -346,7 +350,7 @@ pub fn build_command_guard_card(
 ) -> Value {
     let (cmd_preview, _) = truncate_chars(command_line, 700);
     let md = format!(
-        "**工作区**：`{}`\n**用途说明**：{}\n**待执行命令**：\n```\n{}\n```",
+        "**工作区**：`{}`\n\n**用途说明**：{}\n\n**待执行命令**：\n```\n{}\n```",
         if workspace_name.is_empty() {
             "默认工作区"
         } else {
@@ -401,15 +405,15 @@ pub fn build_resolved_card(
         format!("**处理状态**：{}", status_line),
     ];
     if !detail_preview.is_empty() {
-        lines.push(format!("**下发内容**：\n{}", detail_preview));
+        lines.push(format!("**下发内容**：\n\n{}", detail_preview));
     }
     if let Some(hint) = extra_hint {
         if !hint.trim().is_empty() {
-            lines.push(format!("---\n💡 {}", hint.trim()));
+            lines.push(format!("---\n\n💡 {}", hint.trim()));
         }
     }
 
-    let mut elements = vec![json!({ "tag": "markdown", "content": lines.join("\n") })];
+    let mut elements = vec![json!({ "tag": "markdown", "content": lines.join("\n\n") })];
 
     if let Some(orig) = original_summary.map(str::trim).filter(|s| !s.is_empty()) {
         let (orig_preview, _) = truncate_chars(orig, 1200);

@@ -22,6 +22,7 @@ use crate::config::{
 };
 use crate::transcript::{extract_turn_context, TurnContext};
 use crate::updater::{current_app_version, current_version_code};
+use crate::win_sys::{protect_secret, unprotect_secret};
 
 #[async_trait::async_trait]
 pub trait Notifier: Send + Sync {
@@ -175,6 +176,7 @@ struct InnerState {
     pending_slots: Vec<PendingSlot>,
     recent_sessions: VecDeque<SessionRecord>,
     ls_endpoint: Option<LsEndpoint>,
+    sticky_target_workspace: Option<(String, Instant)>,
     queued_instructions: Vec<QueuedInstruction>,
     cancel_targets: Vec<String>,
     last_context: Option<TurnContext>,
@@ -202,6 +204,39 @@ fn sessions_store_path(store_path: &Path) -> PathBuf {
 
 fn history_store_path(store_path: &Path) -> PathBuf {
     store_path.with_file_name("history.json")
+}
+
+fn ls_state_store_path(store_path: &Path) -> PathBuf {
+    store_path.with_file_name("ls_state.json")
+}
+
+fn load_persisted_ls_endpoint(path: &Path) -> Option<LsEndpoint> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut parsed = serde_json::from_str::<LsEndpoint>(&raw).ok()?;
+    parsed.csrf_token = unprotect_secret(&parsed.csrf_token);
+    if parsed.address.trim().is_empty() || parsed.csrf_token.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn save_persisted_ls_endpoint(path: &Path, ls: &LsEndpoint) {
+    if ls.address.trim().is_empty() || ls.csrf_token.trim().is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let encrypted = LsEndpoint {
+        address: ls.address.clone(),
+        csrf_token: protect_secret(&ls.csrf_token),
+    };
+    if let Ok(json_str) = serde_json::to_string_pretty(&encrypted) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json_str).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
 }
 
 fn app_log_file_path(store_path: &Path) -> PathBuf {
@@ -361,6 +396,18 @@ fn is_workspace_token(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+fn parse_bare_at_workspace(text: &str) -> Option<String> {
+    let rest = text.trim().strip_prefix('@')?;
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if is_workspace_token(rest) {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
 fn parse_at_workspace_prefix(text: &str) -> Option<(String, String)> {
     let rest = text.trim().strip_prefix('@')?;
     let split_idx = rest.find(char::is_whitespace)?;
@@ -463,6 +510,7 @@ pub struct BridgeCoordinator {
     store_path: PathBuf,
     sessions_path: PathBuf,
     history_path: PathBuf,
+    ls_state_path: PathBuf,
     log_path: PathBuf,
     notifier: Arc<dyn Notifier>,
     launcher: Arc<dyn ConversationLauncher>,
@@ -481,10 +529,12 @@ impl BridgeCoordinator {
     ) -> Self {
         let sessions_path = sessions_store_path(&store_path);
         let history_path = history_store_path(&store_path);
+        let ls_state_path = ls_state_store_path(&store_path);
         let log_path = app_log_file_path(&store_path);
         let store = PersistedStore::load(&store_path);
         let persisted_sessions = load_persisted_sessions(&sessions_path);
         let persisted_history = load_persisted_history(&history_path);
+        let persisted_ls = load_persisted_ls_endpoint(&ls_state_path);
         let last_context = persisted_sessions.front().map(|s| s.turn_context.clone());
 
         // Automatically clean up downloaded mobile screenshots older than 14 days
@@ -506,7 +556,8 @@ impl BridgeCoordinator {
             seen_card_events: VecDeque::with_capacity(500),
             pending_slots: Vec::new(),
             recent_sessions: persisted_sessions,
-            ls_endpoint: None,
+            ls_endpoint: persisted_ls,
+            sticky_target_workspace: None,
             queued_instructions: Vec::new(),
             cancel_targets: Vec::new(),
             last_context,
@@ -528,6 +579,7 @@ impl BridgeCoordinator {
             store_path,
             sessions_path,
             history_path,
+            ls_state_path,
             log_path,
             notifier,
             launcher,
@@ -1006,12 +1058,13 @@ impl BridgeCoordinator {
         let mut guard = self.lock_inner();
         let has_addr = !ls.address.trim().is_empty() && !ls.csrf_token.trim().is_empty();
         if has_addr {
+            save_persisted_ls_endpoint(&self.ls_state_path, &ls);
             guard.ls_endpoint = Some(ls);
             self.push_log_locked(
                 &mut guard,
                 "INFO",
                 "system",
-                "已同步 Antigravity 本地会话服务连接（支持任务结束后从手机拉起新会话）",
+                "已同步并加密保存 Antigravity 本地会话服务连接（重启后自动保留）",
             );
         }
         if project_id.is_some() || workspace_name.is_some() || conversation_id.is_some() {
@@ -1249,6 +1302,7 @@ impl BridgeCoordinator {
         let env_meta = extract_hook_env(&payload);
         if let Some(ls) = env_meta.ls_endpoint.clone() {
             let mut guard = self.lock_inner();
+            save_persisted_ls_endpoint(&self.ls_state_path, &ls);
             guard.ls_endpoint = Some(ls);
         }
 
@@ -2152,7 +2206,7 @@ impl BridgeCoordinator {
         parent_id: Option<&str>,
     ) {
         let clean_parent = parent_id.map(str::trim).filter(|s| !s.is_empty());
-        let (explicit_ws, effective) = match parse_at_workspace_prefix(raw_instruction) {
+        let (mut explicit_ws, effective) = match parse_at_workspace_prefix(raw_instruction) {
             Some((ws, body)) => (Some(ws), body),
             None => (None, raw_instruction.to_string()),
         };
@@ -2167,6 +2221,13 @@ impl BridgeCoordinator {
 
         let match_outcome = {
             let mut guard = self.lock_inner();
+            if explicit_ws.is_none() && clean_parent.is_none() {
+                if let Some((sticky_ws, created)) = guard.sticky_target_workspace.take() {
+                    if created.elapsed() < Duration::from_secs(300) {
+                        explicit_ws = Some(sticky_ws);
+                    }
+                }
+            }
             if let Some(ref ws) = explicit_ws {
                 if let Some(idx) =
                     Self::find_pending_index_locked(&guard, None, None, Some(ws), false)
@@ -2195,6 +2256,19 @@ impl BridgeCoordinator {
                     })
                     .unwrap_or(false);
 
+                let distinct_pending_workspaces: Vec<String> = {
+                    let mut uniq = Vec::new();
+                    for p in guard.pending_slots.iter().rev() {
+                        if !uniq
+                            .iter()
+                            .any(|w: &String| w.eq_ignore_ascii_case(&p.workspace_name))
+                        {
+                            uniq.push(p.workspace_name.clone());
+                        }
+                    }
+                    uniq
+                };
+
                 if quoted_is_known {
                     if let Some(idx) =
                         Self::find_pending_index_locked(&guard, None, clean_parent, None, false)
@@ -2209,14 +2283,8 @@ impl BridgeCoordinator {
                     } else {
                         PendingMatch::QuotedCompleted
                     }
-                } else if guard.pending_slots.len() > 1 {
-                    let names = guard
-                        .pending_slots
-                        .iter()
-                        .rev()
-                        .map(|p| p.workspace_name.clone())
-                        .collect();
-                    PendingMatch::Ambiguous(names)
+                } else if distinct_pending_workspaces.len() > 1 {
+                    PendingMatch::Ambiguous(distinct_pending_workspaces)
                 } else if let Some(idx) =
                     Self::find_pending_index_locked(&guard, None, None, None, true)
                 {
@@ -2529,6 +2597,30 @@ impl BridgeCoordinator {
 
         self.log("INFO", "feishu", format!("收到手机飞书消息：{}", cleaned));
         let lower = cleaned.to_lowercase();
+
+        if let Some(ws) = parse_bare_at_workspace(cleaned) {
+            {
+                let mut guard = self.lock_inner();
+                guard.sticky_target_workspace = Some((ws.clone(), Instant::now()));
+                self.push_log_locked(
+                    &mut guard,
+                    "INFO",
+                    "feishu",
+                    format!("已锁定下一条消息/截图的目标工作区为 {}", ws),
+                );
+            }
+            let _ = self
+                .notifier
+                .send_text(
+                    chat_id,
+                    &format!(
+                        "🎯 已锁定下一条消息或截图的目标工作区为 `{}`（5 分钟内有效），现在直接发截图或指令即可定向发送给它！",
+                        ws
+                    ),
+                )
+                .await;
+            return;
+        }
 
         if matches!(lower.as_str(), "/version" | "版本") {
             let cfg = self.get_config();
