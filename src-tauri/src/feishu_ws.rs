@@ -11,8 +11,9 @@ use crate::coordinator::{BridgeCoordinator, CardActionEvent};
 use crate::feishu_api::FeishuCredentials;
 use crate::feishu_proto::{
     build_event_ack_frame, build_ping_frame, decode_frame, encode_frame,
-    extract_feishu_message_text, FrameCombiner, FRAME_METHOD_CONTROL, FRAME_METHOD_DATA,
-    HEADER_MESSAGE_ID, HEADER_SEQ, HEADER_SUM, HEADER_TYPE,
+    extract_feishu_image_key, extract_feishu_message_text, extract_feishu_post_images,
+    FrameCombiner, FRAME_METHOD_CONTROL, FRAME_METHOD_DATA, HEADER_MESSAGE_ID, HEADER_SEQ,
+    HEADER_SUM, HEADER_TYPE,
 };
 
 pub struct FeishuWsController {
@@ -271,7 +272,54 @@ async fn ws_supervisor_loop(
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
 
-                                        if let Some(text) = extract_feishu_message_text(im_type, raw_content) {
+                                        let im_type_owned = im_type.to_string();
+                                        if im_type == "image" {
+                                            if let Some(img_key) = extract_feishu_image_key(raw_content) {
+                                                let c_clone = Arc::clone(&coord);
+                                                tokio::spawn(async move {
+                                                    c_clone
+                                                        .handle_feishu_image(
+                                                            &open_id,
+                                                            &chat_id,
+                                                            &im_msg_id,
+                                                            &img_key,
+                                                            None,
+                                                            parent_id.as_deref(),
+                                                        )
+                                                        .await;
+                                                });
+                                            }
+                                        } else if im_type == "post" {
+                                            let text = extract_feishu_message_text(im_type, raw_content);
+                                            let imgs = extract_feishu_post_images(raw_content);
+                                            let c_clone = Arc::clone(&coord);
+                                            if let Some(first_img) = imgs.into_iter().next() {
+                                                tokio::spawn(async move {
+                                                    c_clone
+                                                        .handle_feishu_image(
+                                                            &open_id,
+                                                            &chat_id,
+                                                            &im_msg_id,
+                                                            &first_img,
+                                                            text.as_deref(),
+                                                            parent_id.as_deref(),
+                                                        )
+                                                        .await;
+                                                });
+                                            } else if let Some(t) = text {
+                                                tokio::spawn(async move {
+                                                    c_clone
+                                                        .handle_feishu_text_with_reply(
+                                                            &open_id,
+                                                            &chat_id,
+                                                            &t,
+                                                            &im_msg_id,
+                                                            parent_id.as_deref(),
+                                                        )
+                                                        .await;
+                                                });
+                                            }
+                                        } else if let Some(text) = extract_feishu_message_text(im_type, raw_content) {
                                             let c_clone = Arc::clone(&coord);
                                             tokio::spawn(async move {
                                                 c_clone
@@ -285,11 +333,17 @@ async fn ws_supervisor_loop(
                                                     .await;
                                             });
                                         } else {
-                                            coord.log(
-                                                "WARN",
-                                                "feishu",
-                                                format!("收到非文本/空内容飞书消息 (type={})，已跳过", im_type),
-                                            );
+                                            let c_clone = Arc::clone(&coord);
+                                            tokio::spawn(async move {
+                                                c_clone
+                                                    .handle_feishu_unsupported_message(
+                                                        &open_id,
+                                                        &chat_id,
+                                                        &im_msg_id,
+                                                        &im_type_owned,
+                                                    )
+                                                    .await;
+                                            });
                                         }
                                     } else if ev_type == "card.action.trigger" || msg_type == "card" {
                                         let event_id = ev_json

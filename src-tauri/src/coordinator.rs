@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -24,6 +24,13 @@ use crate::transcript::{extract_turn_context, TurnContext};
 pub trait Notifier: Send + Sync {
     async fn send_card(&self, chat_id: &str, card: &Value) -> Result<String, String>;
     async fn send_text(&self, chat_id: &str, text: &str) -> Result<String, String>;
+    async fn download_image(
+        &self,
+        _message_id: &str,
+        _image_key: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        Err("当前通知通道未实现图片资源下载".to_string())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -98,6 +105,7 @@ pub struct DashboardState {
 #[derive(Debug, Clone)]
 pub struct StatusSnapshot {
     pub mode: WorkMode,
+    pub ws_state: String,
     pub bound_open_id: String,
     pub bound_chat_id: String,
     pub pending: Option<PendingSnapshot>,
@@ -110,6 +118,7 @@ struct PendingSlot {
     kind: String,
     workspace_name: String,
     summary: String,
+    full_summary: String,
     card_message_id: Option<String>,
     created_at: Instant,
     tx: oneshot::Sender<Value>,
@@ -146,8 +155,10 @@ struct HookEnvMeta {
 }
 
 struct ResolvedSlotInfo {
+    request_id: String,
     workspace_name: String,
     kind: String,
+    original_summary: String,
 }
 
 struct InnerState {
@@ -160,10 +171,20 @@ struct InnerState {
     recent_sessions: VecDeque<SessionRecord>,
     ls_endpoint: Option<LsEndpoint>,
     queued_instructions: Vec<QueuedInstruction>,
+    cancel_targets: Vec<String>,
     last_context: Option<TurnContext>,
     history: VecDeque<HistoryRecord>,
     logs: VecDeque<LogEntry>,
     next_log_id: u64,
+}
+
+enum IncomingAuth {
+    Duplicate,
+    WelcomeBind(Value),
+    NeedPairing,
+    WrongPairing,
+    Intruder,
+    Authorized,
 }
 
 fn now_hms() -> String {
@@ -172,6 +193,14 @@ fn now_hms() -> String {
 
 fn sessions_store_path(store_path: &Path) -> PathBuf {
     store_path.with_file_name("sessions.json")
+}
+
+fn images_store_dir(store_path: &Path) -> PathBuf {
+    store_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("images")
 }
 
 fn load_persisted_sessions(path: &Path) -> VecDeque<SessionRecord> {
@@ -194,7 +223,6 @@ fn save_persisted_sessions(path: &Path, sessions: &VecDeque<SessionRecord>) {
         .take(36)
         .map(|s| {
             let mut copy = s.clone();
-            // Keep persisted latest_response bounded so sessions.json stays lightweight
             if copy.turn_context.latest_response.chars().count() > 2400 {
                 copy.turn_context.latest_response =
                     copy.turn_context.latest_response.chars().take(2400).collect();
@@ -302,6 +330,26 @@ fn parse_at_workspace_prefix(text: &str) -> Option<(String, String)> {
     Some((ws.to_string(), body.to_string()))
 }
 
+fn localize_msg_type(msg_type: &str) -> &'static str {
+    match msg_type {
+        "audio" => "语音",
+        "file" => "文件",
+        "media" => "视频",
+        "sticker" => "表情包",
+        "interactive" => "转发卡片",
+        _ => "该类型",
+    }
+}
+
+fn localize_run_state(run_state: &str) -> &'static str {
+    match run_state {
+        "RUN_STATE_RUNNING" => "🟢 运行中",
+        "RUN_STATE_IDLE" => "⚪ 已空闲",
+        "RUN_STATE_CANCELLING" => "🟠 正在中止",
+        _ => "❔ 状态未知",
+    }
+}
+
 fn continue_json(instruction: &str) -> Value {
     json!({
         "decision": "continue",
@@ -406,6 +454,7 @@ impl BridgeCoordinator {
             recent_sessions: persisted_sessions,
             ls_endpoint: None,
             queued_instructions: Vec::new(),
+            cancel_targets: Vec::new(),
             last_context,
             history: VecDeque::with_capacity(80),
             logs: VecDeque::with_capacity(250),
@@ -419,6 +468,10 @@ impl BridgeCoordinator {
             launcher,
             inner: Mutex::new(inner),
         }
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn push_log_locked(inner: &mut InnerState, level: &str, category: &str, msg: impl Into<String>) {
@@ -556,7 +609,9 @@ impl BridgeCoordinator {
         for p in inner.pending_slots.iter().rev() {
             if !p.workspace_name.is_empty()
                 && p.workspace_name != "默认工作区"
-                && !out.iter().any(|w: &String| w.eq_ignore_ascii_case(&p.workspace_name))
+                && !out
+                    .iter()
+                    .any(|w: &String| w.eq_ignore_ascii_case(&p.workspace_name))
             {
                 out.push(p.workspace_name.clone());
             }
@@ -564,7 +619,9 @@ impl BridgeCoordinator {
         for s in inner.recent_sessions.iter() {
             if !s.workspace_name.is_empty()
                 && s.workspace_name != "默认工作区"
-                && !out.iter().any(|w: &String| w.eq_ignore_ascii_case(&s.workspace_name))
+                && !out
+                    .iter()
+                    .any(|w: &String| w.eq_ignore_ascii_case(&s.workspace_name))
             {
                 out.push(s.workspace_name.clone());
             }
@@ -609,6 +666,18 @@ impl BridgeCoordinator {
         None
     }
 
+    fn take_cancel_for_workspace_locked(inner: &mut InnerState, workspace: &str) -> bool {
+        if let Some(idx) = inner
+            .cancel_targets
+            .iter()
+            .position(|t| t == "*" || t.eq_ignore_ascii_case(workspace))
+        {
+            inner.cancel_targets.remove(idx);
+            return true;
+        }
+        false
+    }
+
     fn resolve_slot_locked(
         &self,
         guard: &mut InnerState,
@@ -651,8 +720,10 @@ impl BridgeCoordinator {
             format!("下发下一步指令至 {}：{}", slot.workspace_name, instruction),
         );
         let info = ResolvedSlotInfo {
+            request_id: slot.request_id,
             workspace_name: slot.workspace_name,
             kind: slot.kind,
+            original_summary: slot.full_summary,
         };
         let _ = slot.tx.send(out);
         info
@@ -734,23 +805,107 @@ impl BridgeCoordinator {
         inner.recent_sessions.front().cloned()
     }
 
-    pub fn log(&self, level: &str, category: &str, msg: impl Into<String>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            Self::push_log_locked(&mut guard, level, category, msg);
+    fn authorize_incoming_message(
+        &self,
+        open_id: &str,
+        chat_id: &str,
+        msg_id: &str,
+        cleaned_text_for_bind: Option<&str>,
+    ) -> IncomingAuth {
+        let mut guard = self.lock_inner();
+        if !msg_id.is_empty() {
+            if guard.seen_messages.iter().any(|m| m == msg_id) {
+                return IncomingAuth::Duplicate;
+            }
+            guard.seen_messages.push_back(msg_id.to_string());
+            while guard.seen_messages.len() > 500 {
+                guard.seen_messages.pop_front();
+            }
         }
+
+        if guard.store.bound_open_id.is_empty() {
+            let code = guard.store.config.pairing_code.trim().to_string();
+            if !code.is_empty() {
+                if let Some(cleaned) = cleaned_text_for_bind {
+                    if let Some(rest) = cleaned
+                        .strip_prefix("/bind ")
+                        .or_else(|| cleaned.strip_prefix("绑定 "))
+                    {
+                        if rest.trim() == code {
+                            guard.store.bound_open_id = open_id.to_string();
+                            guard.store.bound_chat_id = chat_id.to_string();
+                            let _ = guard.store.save(&self.store_path);
+                            Self::push_log_locked(
+                                &mut guard,
+                                "INFO",
+                                "feishu",
+                                format!("配对成功，已绑定手机会话 {}", chat_id),
+                            );
+                            let p_desc = Self::pending_desc_locked(&guard);
+                            let q_desc = Self::queued_descriptions_locked(&guard);
+                            let workspaces = Self::known_workspaces_locked(&guard);
+                            let card = build_welcome_card(
+                                guard.store.mode,
+                                guard.store.config.command_guard,
+                                &p_desc,
+                                &q_desc,
+                                &workspaces,
+                            );
+                            return IncomingAuth::WelcomeBind(card);
+                        } else {
+                            return IncomingAuth::WrongPairing;
+                        }
+                    }
+                }
+                return IncomingAuth::NeedPairing;
+            }
+            guard.store.bound_open_id = open_id.to_string();
+            guard.store.bound_chat_id = chat_id.to_string();
+            let _ = guard.store.save(&self.store_path);
+            Self::push_log_locked(
+                &mut guard,
+                "INFO",
+                "feishu",
+                format!("首次发消息自动绑定手机会话 {}", chat_id),
+            );
+            let p_desc = Self::pending_desc_locked(&guard);
+            let q_desc = Self::queued_descriptions_locked(&guard);
+            let workspaces = Self::known_workspaces_locked(&guard);
+            let card = build_welcome_card(
+                guard.store.mode,
+                guard.store.config.command_guard,
+                &p_desc,
+                &q_desc,
+                &workspaces,
+            );
+            return IncomingAuth::WelcomeBind(card);
+        }
+
+        if guard.store.bound_open_id != open_id {
+            return IncomingAuth::Intruder;
+        }
+
+        if !chat_id.is_empty() && guard.store.bound_chat_id != chat_id {
+            guard.store.bound_chat_id = chat_id.to_string();
+            let _ = guard.store.save(&self.store_path);
+        }
+        IncomingAuth::Authorized
+    }
+
+    pub fn log(&self, level: &str, category: &str, msg: impl Into<String>) {
+        let mut guard = self.lock_inner();
+        Self::push_log_locked(&mut guard, level, category, msg);
     }
 
     pub fn clear_logs(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.logs.clear();
-        }
+        let mut guard = self.lock_inner();
+        guard.logs.clear();
     }
 
     pub fn set_ws_status(&self, state: &str, message: impl Into<String>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.ws_state = state.to_string();
-            guard.ws_message = message.into();
-        }
+        let mut guard = self.lock_inner();
+        guard.ws_state = state.to_string();
+        guard.ws_message = message.into();
     }
 
     pub fn register_ls_context(
@@ -761,41 +916,37 @@ impl BridgeCoordinator {
         workspace_path: Option<String>,
         conversation_id: Option<String>,
     ) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let has_addr = !ls.address.trim().is_empty() && !ls.csrf_token.trim().is_empty();
-            if has_addr {
-                guard.ls_endpoint = Some(ls);
-                Self::push_log_locked(
-                    &mut guard,
-                    "INFO",
-                    "system",
-                    "已同步 Antigravity 本地会话服务连接（支持任务结束后从手机拉起新会话）",
-                );
-            }
-            if project_id.is_some() || workspace_name.is_some() || conversation_id.is_some() {
-                self.record_session_locked(
-                    &mut guard,
-                    SessionRecord {
-                        request_id: String::new(),
-                        card_message_id: None,
-                        conversation_id: conversation_id.unwrap_or_default(),
-                        workspace_name: workspace_name.unwrap_or_else(|| "默认工作区".to_string()),
-                        workspace_path: workspace_path.unwrap_or_default(),
-                        project_id,
-                        environment_id: None,
-                        model_name: String::new(),
-                        turn_context: TurnContext::default(),
-                    },
-                );
-            }
+        let mut guard = self.lock_inner();
+        let has_addr = !ls.address.trim().is_empty() && !ls.csrf_token.trim().is_empty();
+        if has_addr {
+            guard.ls_endpoint = Some(ls);
+            Self::push_log_locked(
+                &mut guard,
+                "INFO",
+                "system",
+                "已同步 Antigravity 本地会话服务连接（支持任务结束后从手机拉起新会话）",
+            );
+        }
+        if project_id.is_some() || workspace_name.is_some() || conversation_id.is_some() {
+            self.record_session_locked(
+                &mut guard,
+                SessionRecord {
+                    request_id: String::new(),
+                    card_message_id: None,
+                    conversation_id: conversation_id.unwrap_or_default(),
+                    workspace_name: workspace_name.unwrap_or_else(|| "默认工作区".to_string()),
+                    workspace_path: workspace_path.unwrap_or_default(),
+                    project_id,
+                    environment_id: None,
+                    model_name: String::new(),
+                    turn_context: TurnContext::default(),
+                },
+            );
         }
     }
 
     pub fn get_config(&self) -> AppConfigDto {
-        self.inner
-            .lock()
-            .map(|g| g.store.config.clone())
-            .unwrap_or_default()
+        self.lock_inner().store.config.clone()
     }
 
     pub fn update_config(&self, mut next: AppConfigDto) -> Result<(), String> {
@@ -811,7 +962,7 @@ impl BridgeCoordinator {
         if next.continuation_model.trim().is_empty() {
             next.continuation_model = "pro".to_string();
         }
-        let mut guard = self.inner.lock().map_err(|_| "lock poisoned")?;
+        let mut guard = self.lock_inner();
         if next.feishu_app_secret.trim().is_empty()
             && !guard.store.config.feishu_app_secret.trim().is_empty()
         {
@@ -824,19 +975,18 @@ impl BridgeCoordinator {
     }
 
     pub fn set_mode(&self, mode: WorkMode) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.store.mode = mode;
-            let _ = guard.store.save(&self.store_path);
-            Self::push_log_locked(
-                &mut guard,
-                "INFO",
-                "system",
-                format!("切换工作模式为：{}", mode.label()),
-            );
-            if matches!(mode, WorkMode::Paused | WorkMode::NotifyOnly) {
-                for slot in guard.pending_slots.drain(..) {
-                    let _ = slot.tx.send(json!({}));
-                }
+        let mut guard = self.lock_inner();
+        guard.store.mode = mode;
+        let _ = guard.store.save(&self.store_path);
+        Self::push_log_locked(
+            &mut guard,
+            "INFO",
+            "system",
+            format!("切换工作模式为：{}", mode.label()),
+        );
+        if matches!(mode, WorkMode::Paused | WorkMode::NotifyOnly) {
+            for slot in guard.pending_slots.drain(..) {
+                let _ = slot.tx.send(json!({}));
             }
         }
     }
@@ -846,32 +996,31 @@ impl BridgeCoordinator {
     }
 
     pub fn release_pending_by_id(&self, request_id: Option<&str>) -> bool {
-        if let Ok(mut guard) = self.inner.lock() {
-            let idx = Self::find_pending_index_locked(
-                &guard,
-                request_id,
-                None,
-                None,
-                request_id.is_none(),
+        let mut guard = self.lock_inner();
+        let idx = Self::find_pending_index_locked(
+            &guard,
+            request_id,
+            None,
+            None,
+            request_id.is_none(),
+        );
+        if let Some(i) = idx {
+            let slot = guard.pending_slots.remove(i);
+            Self::push_history_locked(
+                &mut guard,
+                &slot.workspace_name,
+                &slot.kind,
+                "释放回电脑",
+                "手动释放挂起等待",
             );
-            if let Some(i) = idx {
-                let slot = guard.pending_slots.remove(i);
-                Self::push_history_locked(
-                    &mut guard,
-                    &slot.workspace_name,
-                    &slot.kind,
-                    "释放回电脑",
-                    "手动释放挂起等待",
-                );
-                Self::push_log_locked(
-                    &mut guard,
-                    "INFO",
-                    "hook",
-                    format!("已释放工作区 {} 的等待任务", slot.workspace_name),
-                );
-                let _ = slot.tx.send(json!({}));
-                return true;
-            }
+            Self::push_log_locked(
+                &mut guard,
+                "INFO",
+                "hook",
+                format!("已释放工作区 {} 的等待任务", slot.workspace_name),
+            );
+            let _ = slot.tx.send(json!({}));
+            return true;
         }
         false
     }
@@ -881,10 +1030,7 @@ impl BridgeCoordinator {
     }
 
     pub fn resolve_pending_by_id(&self, request_id: Option<&str>, instruction: &str) -> bool {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
+        let mut guard = self.lock_inner();
         let idx = Self::find_pending_index_locked(
             &guard,
             request_id,
@@ -904,31 +1050,30 @@ impl BridgeCoordinator {
     }
 
     pub fn clear_queued_instruction_for(&self, workspace: Option<&str>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
-                guard
-                    .queued_instructions
-                    .retain(|q| !q.workspace_name.eq_ignore_ascii_case(ws));
-            } else {
-                guard.queued_instructions.clear();
-            }
+        let mut guard = self.lock_inner();
+        if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+            guard
+                .queued_instructions
+                .retain(|q| !q.workspace_name.eq_ignore_ascii_case(ws));
+        } else {
+            guard.queued_instructions.clear();
         }
     }
 
     pub fn unbind_user(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.store.bound_open_id.clear();
-            guard.store.bound_chat_id.clear();
-            let _ = guard.store.save(&self.store_path);
-            Self::push_log_locked(&mut guard, "WARN", "feishu", "已解除飞书手机账号绑定");
-        }
+        let mut guard = self.lock_inner();
+        guard.store.bound_open_id.clear();
+        guard.store.bound_chat_id.clear();
+        let _ = guard.store.save(&self.store_path);
+        Self::push_log_locked(&mut guard, "WARN", "feishu", "已解除飞书手机账号绑定");
     }
 
     pub fn snapshot(&self) -> StatusSnapshot {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let pending_list = Self::pending_snapshots_locked(&guard);
         StatusSnapshot {
             mode: guard.store.mode,
+            ws_state: guard.ws_state.clone(),
             bound_open_id: guard.store.bound_open_id.clone(),
             bound_chat_id: guard.store.bound_chat_id.clone(),
             pending: pending_list.first().cloned(),
@@ -942,7 +1087,7 @@ impl BridgeCoordinator {
         plugin_path: String,
         hook_exe_path: String,
     ) -> DashboardState {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         let pending_list = Self::pending_snapshots_locked(&guard);
         let has_secret = !guard.store.config.feishu_app_secret.trim().is_empty();
         let mut safe_config = guard.store.config.clone();
@@ -976,7 +1121,7 @@ impl BridgeCoordinator {
 
     pub async fn send_test_card(&self) -> Result<String, String> {
         let (chat_id, card) = {
-            let guard = self.inner.lock().map_err(|_| "lock poisoned")?;
+            let guard = self.lock_inner();
             if guard.store.bound_chat_id.is_empty() {
                 return Err("尚未绑定手机会话：请先在安卓飞书找到你的机器人并发送任意消息（如“你好”）完成自动绑定".to_string());
             }
@@ -1008,9 +1153,54 @@ impl BridgeCoordinator {
 
         let env_meta = extract_hook_env(&payload);
         if let Some(ls) = env_meta.ls_endpoint.clone() {
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.ls_endpoint = Some(ls);
+            let mut guard = self.lock_inner();
+            guard.ls_endpoint = Some(ls);
+        }
+
+        if event_name == "PreInvocation" {
+            let workspace = workspace_label(&payload);
+            let (should_cancel, chat_id) = {
+                let mut guard = self.lock_inner();
+                let hit = Self::take_cancel_for_workspace_locked(&mut guard, &workspace);
+                if hit {
+                    Self::push_history_locked(
+                        &mut guard,
+                        &workspace,
+                        "PreInvocation",
+                        "远程刹停",
+                        "手机 /cancel 中止执行",
+                    );
+                    Self::push_log_locked(
+                        &mut guard,
+                        "WARN",
+                        "hook",
+                        format!("远程 /cancel 已生效，中止工作区 {} 的当前执行", workspace),
+                    );
+                }
+                (hit, guard.store.bound_chat_id.clone())
+            };
+            if should_cancel {
+                if !chat_id.is_empty() {
+                    let _ = self
+                        .notifier
+                        .send_text(
+                            &chat_id,
+                            &format!("🛑 远程中止已生效：工作区 `{}` 的任务已安全停止。", workspace),
+                        )
+                        .await;
+                }
+                return json!({
+                    "injectSteps": [
+                        {
+                            "errorMessage": {
+                                "userMessage": "用户已通过手机飞书发送 /cancel 紧急中止当前任务。"
+                            }
+                        }
+                    ],
+                    "terminationBehavior": "terminate"
+                });
             }
+            return json!({});
         }
 
         if event_name == "SessionStart" {
@@ -1033,28 +1223,27 @@ impl BridgeCoordinator {
                 .map(|root| !root.is_empty() && !conv_id.is_empty() && root != conv_id)
                 .unwrap_or(false);
             if !is_subagent {
-                if let Ok(mut guard) = self.inner.lock() {
-                    self.record_session_locked(
-                        &mut guard,
-                        SessionRecord {
-                            request_id: String::new(),
-                            card_message_id: None,
-                            conversation_id: conv_id,
-                            workspace_name: workspace,
-                            workspace_path: ws_path,
-                            project_id: env_meta.project_id,
-                            environment_id: None,
-                            model_name,
-                            turn_context: TurnContext::default(),
-                        },
-                    );
-                }
+                let mut guard = self.lock_inner();
+                self.record_session_locked(
+                    &mut guard,
+                    SessionRecord {
+                        request_id: String::new(),
+                        card_message_id: None,
+                        conversation_id: conv_id,
+                        workspace_name: workspace,
+                        workspace_path: ws_path,
+                        project_id: env_meta.project_id,
+                        environment_id: None,
+                        model_name,
+                        turn_context: TurnContext::default(),
+                    },
+                );
             }
             return json!({});
         }
 
         let (mode, chat_id, command_guard, timeout_sec) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             (
                 guard.store.mode,
                 guard.store.bound_chat_id.clone(),
@@ -1062,6 +1251,40 @@ impl BridgeCoordinator {
                 guard.store.config.wait_timeout_sec,
             )
         };
+
+        // PreToolUse also honors remote /cancel even if command_guard is off
+        if event_name == "PreToolUse" {
+            let workspace = workspace_label(&payload);
+            let should_cancel = {
+                let mut guard = self.lock_inner();
+                let hit = Self::take_cancel_for_workspace_locked(&mut guard, &workspace);
+                if hit {
+                    Self::push_history_locked(
+                        &mut guard,
+                        &workspace,
+                        "PreToolUse",
+                        "远程刹停",
+                        "手机 /cancel 拦截工具调用",
+                    );
+                }
+                hit
+            };
+            if should_cancel {
+                if !chat_id.is_empty() {
+                    let _ = self
+                        .notifier
+                        .send_text(
+                            &chat_id,
+                            &format!("🛑 已拦截工作区 `{}` 的下一步工具调用并通知中止。", workspace),
+                        )
+                        .await;
+                }
+                return json!({
+                    "decision": "deny",
+                    "reason": "用户已通过手机飞书发送 /cancel 紧急中止当前任务，请立即停止后续工具调用并向用户汇报当前进度。"
+                });
+            }
+        }
 
         if mode == WorkMode::Paused || chat_id.is_empty() {
             return json!({});
@@ -1128,7 +1351,7 @@ impl BridgeCoordinator {
 
         let mut resolved_project_id = env_meta.project_id.clone();
         let mut resolved_env_id: Option<String> = None;
-        let ls_opt = self.inner.lock().ok().and_then(|g| g.ls_endpoint.clone());
+        let ls_opt = self.lock_inner().ls_endpoint.clone();
         if let (Some(ls), true) = (ls_opt, !conv_id.is_empty()) {
             if let Ok(meta) = self.launcher.get_conversation(&ls, &conv_id).await {
                 if meta.parent_conversation_id.is_some() {
@@ -1164,7 +1387,8 @@ impl BridgeCoordinator {
             if term_reason == "MAX_FORCED_INVOCATIONS" {
                 msg.push_str("\n已达到单轮连续远程推进上限，可直接在聊天框输入下阶段计划拉起新会话继续。");
             }
-            if let Ok(mut guard) = self.inner.lock() {
+            {
+                let mut guard = self.lock_inner();
                 self.record_session_locked(
                     &mut guard,
                     SessionRecord {
@@ -1206,7 +1430,7 @@ impl BridgeCoordinator {
         );
 
         let maybe_queued = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             guard.last_context = Some(ctx.clone());
             if mode == WorkMode::Remote {
                 if let Some(q) = Self::take_queued_for_workspace_locked(&mut guard, &workspace) {
@@ -1247,7 +1471,7 @@ impl BridgeCoordinator {
 
         if mode == WorkMode::NotifyOnly {
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 self.record_session_locked(
                     &mut guard,
                     SessionRecord {
@@ -1271,8 +1495,25 @@ impl BridgeCoordinator {
                 &artifact_names,
                 false,
             );
-            let sent_msg_id = self.notifier.send_card(chat_id, &card).await.ok();
-            if let Ok(mut guard) = self.inner.lock() {
+            let sent_msg_id = match self.notifier.send_card(chat_id, &card).await {
+                Ok(mid) => Some(mid),
+                Err(e) => {
+                    self.log("WARN", "feishu", format!("仅通知卡片发送失败，降级为文本通知：{}", e));
+                    let preview: String = ctx.latest_response.chars().take(1200).collect();
+                    self.notifier
+                        .send_text(
+                            chat_id,
+                            &format!(
+                                "✅ 工作区 `{}` 已完成当前回合（卡片降级通知）：\n{}\n\n💡 直接回复本消息即可拉起新会话继续执行。",
+                                workspace, preview
+                            ),
+                        )
+                        .await
+                        .ok()
+                }
+            };
+            {
+                let mut guard = self.lock_inner();
                 if let Some(mid) = sent_msg_id.filter(|s| !s.is_empty()) {
                     if let Some(s) = guard
                         .recent_sessions
@@ -1302,7 +1543,7 @@ impl BridgeCoordinator {
 
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             self.record_session_locked(
                 &mut guard,
                 SessionRecord {
@@ -1325,6 +1566,7 @@ impl BridgeCoordinator {
                     kind: "stop".to_string(),
                     workspace_name: workspace.clone(),
                     summary: ctx.latest_response.chars().take(280).collect(),
+                    full_summary: ctx.latest_response.chars().take(1200).collect(),
                     card_message_id: None,
                     created_at: Instant::now(),
                     tx,
@@ -1346,33 +1588,57 @@ impl BridgeCoordinator {
             &artifact_names,
             true,
         );
-        match self.notifier.send_card(chat_id, &card).await {
+        let delivered_msg_id = match self.notifier.send_card(chat_id, &card).await {
+            Ok(msg_id) => Ok(msg_id),
+            Err(card_err) => {
+                self.log(
+                    "WARN",
+                    "feishu",
+                    format!("推送飞书卡片失败，自动降级为纯文本保底推送：{}", card_err),
+                );
+                let preview: String = ctx.latest_response.chars().take(1200).collect();
+                let fallback = format!(
+                    "⏳ 工作区 `{}` 已完成当前步，等待你的下一步指令（卡片降级为纯文本）：\n{}\n\n💡 直接回复本聊天框即可继续执行，发送 `/stop` 可结束本轮。",
+                    workspace,
+                    if preview.trim().is_empty() {
+                        "（本轮已完成工具操作）"
+                    } else {
+                        preview.as_str()
+                    }
+                );
+                self.notifier.send_text(chat_id, &fallback).await
+            }
+        };
+
+        match delivered_msg_id {
             Ok(msg_id) => {
                 if !msg_id.is_empty() {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        if let Some(slot) = guard
-                            .pending_slots
-                            .iter_mut()
-                            .find(|p| p.request_id == req_id)
-                        {
-                            slot.card_message_id = Some(msg_id.clone());
-                        }
-                        if let Some(sess) = guard
-                            .recent_sessions
-                            .iter_mut()
-                            .find(|s| s.request_id == req_id)
-                        {
-                            sess.card_message_id = Some(msg_id);
-                        }
-                        save_persisted_sessions(&self.sessions_path, &guard.recent_sessions);
+                    let mut guard = self.lock_inner();
+                    if let Some(slot) = guard
+                        .pending_slots
+                        .iter_mut()
+                        .find(|p| p.request_id == req_id)
+                    {
+                        slot.card_message_id = Some(msg_id.clone());
                     }
+                    if let Some(sess) = guard
+                        .recent_sessions
+                        .iter_mut()
+                        .find(|s| s.request_id == req_id)
+                    {
+                        sess.card_message_id = Some(msg_id);
+                    }
+                    save_persisted_sessions(&self.sessions_path, &guard.recent_sessions);
                 }
             }
             Err(e) => {
-                self.log("ERROR", "feishu", format!("推送飞书卡片失败，自动放行：{}", e));
-                if let Ok(mut guard) = self.inner.lock() {
-                    guard.pending_slots.retain(|p| p.request_id != req_id);
-                }
+                self.log(
+                    "ERROR",
+                    "feishu",
+                    format!("卡片与降级文本均推送失败，自动放行：{}", e),
+                );
+                let mut guard = self.lock_inner();
+                guard.pending_slots.retain(|p| p.request_id != req_id);
                 return json!({});
             }
         }
@@ -1380,7 +1646,8 @@ impl BridgeCoordinator {
         match tokio::time::timeout(Duration::from_secs(timeout_sec), rx).await {
             Ok(Ok(val)) => val,
             _ => {
-                let removed = if let Ok(mut guard) = self.inner.lock() {
+                let removed = {
+                    let mut guard = self.lock_inner();
                     let before = guard.pending_slots.len();
                     guard.pending_slots.retain(|p| p.request_id != req_id);
                     let was_present = guard.pending_slots.len() < before;
@@ -1394,8 +1661,6 @@ impl BridgeCoordinator {
                         );
                     }
                     was_present
-                } else {
-                    false
                 };
                 if removed {
                     let _ = self
@@ -1449,7 +1714,7 @@ impl BridgeCoordinator {
 
             let (tx, rx) = oneshot::channel();
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 Self::insert_pending_locked(
                     &mut guard,
                     PendingSlot {
@@ -1457,7 +1722,8 @@ impl BridgeCoordinator {
                         conversation_id: conv_id,
                         kind: "ask_question".to_string(),
                         workspace_name: workspace.clone(),
-                        summary: first_q,
+                        summary: first_q.clone(),
+                        full_summary: first_q,
                         card_message_id: None,
                         created_at: Instant::now(),
                         tx,
@@ -1475,30 +1741,27 @@ impl BridgeCoordinator {
             match self.notifier.send_card(chat_id, &card).await {
                 Ok(msg_id) => {
                     if !msg_id.is_empty() {
-                        if let Ok(mut guard) = self.inner.lock() {
-                            if let Some(slot) = guard
-                                .pending_slots
-                                .iter_mut()
-                                .find(|p| p.request_id == req_id)
-                            {
-                                slot.card_message_id = Some(msg_id);
-                            }
+                        let mut guard = self.lock_inner();
+                        if let Some(slot) = guard
+                            .pending_slots
+                            .iter_mut()
+                            .find(|p| p.request_id == req_id)
+                        {
+                            slot.card_message_id = Some(msg_id);
                         }
                     }
                 }
                 Err(_) => {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.pending_slots.retain(|p| p.request_id != req_id);
-                    }
+                    let mut guard = self.lock_inner();
+                    guard.pending_slots.retain(|p| p.request_id != req_id);
                     return json!({});
                 }
             }
             return match tokio::time::timeout(Duration::from_secs(timeout_sec), rx).await {
                 Ok(Ok(val)) => val,
                 _ => {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.pending_slots.retain(|p| p.request_id != req_id);
-                    }
+                    let mut guard = self.lock_inner();
+                    guard.pending_slots.retain(|p| p.request_id != req_id);
                     json!({})
                 }
             };
@@ -1514,10 +1777,11 @@ impl BridgeCoordinator {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let req_id = format!("req_{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let cmd_desc = format!("待审批命令: {}", cmd_line);
 
             let (tx, rx) = oneshot::channel();
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 Self::insert_pending_locked(
                     &mut guard,
                     PendingSlot {
@@ -1525,7 +1789,8 @@ impl BridgeCoordinator {
                         conversation_id: conv_id,
                         kind: "run_command".to_string(),
                         workspace_name: workspace.clone(),
-                        summary: format!("待审批命令: {}", cmd_line),
+                        summary: cmd_desc.clone(),
+                        full_summary: cmd_desc,
                         card_message_id: None,
                         created_at: Instant::now(),
                         tx,
@@ -1537,30 +1802,27 @@ impl BridgeCoordinator {
             match self.notifier.send_card(chat_id, &card).await {
                 Ok(msg_id) => {
                     if !msg_id.is_empty() {
-                        if let Ok(mut guard) = self.inner.lock() {
-                            if let Some(slot) = guard
-                                .pending_slots
-                                .iter_mut()
-                                .find(|p| p.request_id == req_id)
-                            {
-                                slot.card_message_id = Some(msg_id);
-                            }
+                        let mut guard = self.lock_inner();
+                        if let Some(slot) = guard
+                            .pending_slots
+                            .iter_mut()
+                            .find(|p| p.request_id == req_id)
+                        {
+                            slot.card_message_id = Some(msg_id);
                         }
                     }
                 }
                 Err(_) => {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.pending_slots.retain(|p| p.request_id != req_id);
-                    }
+                    let mut guard = self.lock_inner();
+                    guard.pending_slots.retain(|p| p.request_id != req_id);
                     return json!({});
                 }
             }
             return match tokio::time::timeout(Duration::from_secs(timeout_sec), rx).await {
                 Ok(Ok(val)) => val,
                 _ => {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard.pending_slots.retain(|p| p.request_id != req_id);
-                    }
+                    let mut guard = self.lock_inner();
+                    guard.pending_slots.retain(|p| p.request_id != req_id);
                     json!({"decision": "ask", "reason": "手机审批超时"})
                 }
             };
@@ -1581,7 +1843,7 @@ impl BridgeCoordinator {
         instruction: &str,
     ) -> bool {
         let (ls_opt, session_opt, mode, configured_model) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             let sess = Self::find_session_locked(&guard, request_id, card_message_id, workspace_hint);
             (
                 guard.ls_endpoint.clone(),
@@ -1605,7 +1867,7 @@ impl BridgeCoordinator {
 
         let Some(ls) = ls_opt else {
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 Self::set_queued_instruction_locked(
                     &mut guard,
                     target_ws_name.clone(),
@@ -1660,6 +1922,10 @@ impl BridgeCoordinator {
         } else {
             target_ws_name
         };
+        let ws_path = session_opt
+            .as_ref()
+            .map(|s| s.workspace_path.clone())
+            .unwrap_or_default();
 
         let cfg_m = configured_model.trim();
         let model = if cfg_m.eq_ignore_ascii_case("follow") || cfg_m.is_empty() {
@@ -1682,19 +1948,41 @@ impl BridgeCoordinator {
             .create_conversation(
                 &ls,
                 LaunchConversationRequest {
-                    project_id,
-                    environment_id,
+                    project_id: project_id.clone(),
+                    environment_id: environment_id.clone(),
                     title: Some(title),
-                    model,
+                    model: model.clone(),
                     prompt_text,
                 },
             )
             .await
         {
             Ok(new_conv_id) => {
-                if let Ok(mut guard) = self.inner.lock() {
+                {
+                    let mut guard = self.lock_inner();
                     guard.store.total_synced += 1;
                     let _ = guard.store.save(&self.store_path);
+                    // Immediately register the newly launched conversation at the front of recent_sessions
+                    // so rapid follow-up messages detect RUN_STATE_RUNNING and queue instead of duplicating.
+                    if !new_conv_id.trim().is_empty() {
+                        self.record_session_locked(
+                            &mut guard,
+                            SessionRecord {
+                                request_id: String::new(),
+                                card_message_id: None,
+                                conversation_id: new_conv_id.clone(),
+                                workspace_name: ws_name.clone(),
+                                workspace_path: ws_path,
+                                project_id,
+                                environment_id,
+                                model_name: model.unwrap_or_default(),
+                                turn_context: TurnContext {
+                                    user_request: instruction.to_string(),
+                                    ..Default::default()
+                                },
+                            },
+                        );
+                    }
                     Self::push_history_locked(
                         &mut guard,
                         &ws_name,
@@ -1728,7 +2016,8 @@ impl BridgeCoordinator {
                 true
             }
             Err(err) => {
-                if let Ok(mut guard) = self.inner.lock() {
+                {
+                    let mut guard = self.lock_inner();
                     Self::set_queued_instruction_locked(
                         &mut guard,
                         ws_name.clone(),
@@ -1759,374 +2048,20 @@ impl BridgeCoordinator {
     }
 
     // ------------------------------------------------------------------
-    // Feishu Text & Card Callback Handlers
+    // Shared Dispatch for User Instructions (Text or Screenshot)
     // ------------------------------------------------------------------
-    pub async fn handle_feishu_text(
+    async fn dispatch_user_instruction(
         &self,
-        open_id: &str,
         chat_id: &str,
-        text: &str,
-        msg_id: &str,
-    ) {
-        self.handle_feishu_text_with_reply(open_id, chat_id, text, msg_id, None)
-            .await;
-    }
-
-    pub async fn handle_feishu_text_with_reply(
-        &self,
-        open_id: &str,
-        chat_id: &str,
-        text: &str,
-        msg_id: &str,
+        raw_instruction: &str,
         parent_id: Option<&str>,
     ) {
-        let cleaned = text.trim();
-        if cleaned.is_empty() {
-            return;
-        }
-
-        enum AuthOutcome {
-            WelcomeBind(Value),
-            NeedPairing,
-            WrongPairing,
-            Intruder,
-            Authorized,
-        }
-
-        let auth = {
-            let mut guard = self.inner.lock().unwrap();
-            if !msg_id.is_empty() {
-                if guard.seen_messages.iter().any(|m| m == msg_id) {
-                    return;
-                }
-                guard.seen_messages.push_back(msg_id.to_string());
-                while guard.seen_messages.len() > 500 {
-                    guard.seen_messages.pop_front();
-                }
-            }
-
-            if guard.store.bound_open_id.is_empty() {
-                let code = guard.store.config.pairing_code.trim().to_string();
-                if !code.is_empty() {
-                    if let Some(rest) = cleaned
-                        .strip_prefix("/bind ")
-                        .or_else(|| cleaned.strip_prefix("绑定 "))
-                    {
-                        if rest.trim() == code {
-                            guard.store.bound_open_id = open_id.to_string();
-                            guard.store.bound_chat_id = chat_id.to_string();
-                            let _ = guard.store.save(&self.store_path);
-                            Self::push_log_locked(
-                                &mut guard,
-                                "INFO",
-                                "feishu",
-                                format!("配对成功，已绑定手机会话 {}", chat_id),
-                            );
-                            let p_desc = Self::pending_desc_locked(&guard);
-                            let q_desc = Self::queued_descriptions_locked(&guard);
-                            let workspaces = Self::known_workspaces_locked(&guard);
-                            let card = build_welcome_card(
-                                guard.store.mode,
-                                guard.store.config.command_guard,
-                                &p_desc,
-                                &q_desc,
-                                &workspaces,
-                            );
-                            AuthOutcome::WelcomeBind(card)
-                        } else {
-                            AuthOutcome::WrongPairing
-                        }
-                    } else {
-                        AuthOutcome::NeedPairing
-                    }
-                } else {
-                    guard.store.bound_open_id = open_id.to_string();
-                    guard.store.bound_chat_id = chat_id.to_string();
-                    let _ = guard.store.save(&self.store_path);
-                    Self::push_log_locked(
-                        &mut guard,
-                        "INFO",
-                        "feishu",
-                        format!("首次发消息自动绑定手机会话 {}", chat_id),
-                    );
-                    let p_desc = Self::pending_desc_locked(&guard);
-                    let q_desc = Self::queued_descriptions_locked(&guard);
-                    let workspaces = Self::known_workspaces_locked(&guard);
-                    let card = build_welcome_card(
-                        guard.store.mode,
-                        guard.store.config.command_guard,
-                        &p_desc,
-                        &q_desc,
-                        &workspaces,
-                    );
-                    AuthOutcome::WelcomeBind(card)
-                }
-            } else if guard.store.bound_open_id != open_id {
-                AuthOutcome::Intruder
-            } else {
-                if !chat_id.is_empty() && guard.store.bound_chat_id != chat_id {
-                    guard.store.bound_chat_id = chat_id.to_string();
-                    let _ = guard.store.save(&self.store_path);
-                }
-                AuthOutcome::Authorized
-            }
-        };
-
-        match auth {
-            AuthOutcome::WelcomeBind(card) => {
-                let _ = self.notifier.send_card(chat_id, &card).await;
-                return;
-            }
-            AuthOutcome::NeedPairing => {
-                let _ = self
-                    .notifier
-                    .send_text(chat_id, "🔒 当前客户端启用了配对码，请发送 `/bind 你的配对码` 完成绑定。")
-                    .await;
-                return;
-            }
-            AuthOutcome::WrongPairing => {
-                let _ = self
-                    .notifier
-                    .send_text(chat_id, "❌ 配对码不正确，请核对桌面端设置。")
-                    .await;
-                return;
-            }
-            AuthOutcome::Intruder => {
-                let _ = self
-                    .notifier
-                    .send_text(chat_id, "⛔ 当前电脑客户端已绑定其他飞书账号，拒绝操作。")
-                    .await;
-                return;
-            }
-            AuthOutcome::Authorized => {}
-        }
-
-        self.log("INFO", "feishu", format!("收到手机飞书消息：{}", cleaned));
-        let lower = cleaned.to_lowercase();
-
-        if matches!(lower.as_str(), "/help" | "帮助" | "/status" | "状态") {
-            let card = {
-                let guard = self.inner.lock().unwrap();
-                let p_desc = Self::pending_desc_locked(&guard);
-                let q_desc = Self::queued_descriptions_locked(&guard);
-                let workspaces = Self::known_workspaces_locked(&guard);
-                build_welcome_card(
-                    guard.store.mode,
-                    guard.store.config.command_guard,
-                    &p_desc,
-                    &q_desc,
-                    &workspaces,
-                )
-            };
-            let _ = self.notifier.send_card(chat_id, &card).await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/list" | "列表" | "任务列表") {
-            let summary = {
-                let guard = self.inner.lock().unwrap();
-                let mut lines = vec!["📋 当前工作区与任务状态：".to_string()];
-                if guard.pending_slots.is_empty() {
-                    lines.push("- 挂起等待中：无".to_string());
-                } else {
-                    lines.push("- 挂起等待中：".to_string());
-                    for (i, p) in guard.pending_slots.iter().rev().enumerate() {
-                        lines.push(format!(
-                            "  {}. `{}` ({}, 已等 {}s)",
-                            i + 1,
-                            p.workspace_name,
-                            p.kind,
-                            p.created_at.elapsed().as_secs()
-                        ));
-                    }
-                }
-                if !guard.queued_instructions.is_empty() {
-                    lines.push("- 排队指令：".to_string());
-                    for q in &guard.queued_instructions {
-                        let target = if q.workspace_name.is_empty() {
-                            "任意工作区"
-                        } else {
-                            q.workspace_name.as_str()
-                        };
-                        lines.push(format!("  - `[{}]` {}", target, q.instruction));
-                    }
-                }
-                let known = Self::known_workspaces_locked(&guard);
-                if !known.is_empty() {
-                    lines.push(format!("- 最近工作区：{}", known.join("、")));
-                }
-                lines.push("💡 可直接在对应卡片输入框提交，或发 `@工作区名 下阶段计划` 定向执行。".to_string());
-                lines.join("\n")
-            };
-            let _ = self.notifier.send_text(chat_id, &summary).await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/remote" | "值守" | "开启值守" | "远程模式") {
-            self.set_mode(WorkMode::Remote);
-            let _ = self
-                .notifier
-                .send_text(chat_id, "📱 已切换为【远程值守模式】：电脑每完成一步都会推送并等待你的下一步指令。")
-                .await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/notify" | "仅通知" | "通知模式") {
-            self.set_mode(WorkMode::NotifyOnly);
-            let _ = self
-                .notifier
-                .send_text(chat_id, "🔔 已切换为【仅通知模式】：推送完成进度但不阻塞电脑端，可直接在卡片输入下阶段计划拉起新会话。")
-                .await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/pc" | "/pause" | "电脑" | "电脑模式" | "暂停") {
-            self.set_mode(WorkMode::Paused);
-            let _ = self
-                .notifier
-                .send_text(chat_id, "💻 已切换为【电脑前模式】：已释放挂起任务并暂停推送，离开时发 `/remote` 即可恢复。")
-                .await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/stop" | "停止" | "结束本轮") {
-            let msg = if self.release_pending() {
-                "⏸️ 已结束本轮等待，电脑停留在当前步。"
-            } else {
-                "ℹ️ 当前没有正在等待确认的任务。"
-            };
-            let _ = self.notifier.send_text(chat_id, msg).await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/clear" | "清空队列") {
-            self.clear_queued_instruction();
-            let _ = self
-                .notifier
-                .send_text(chat_id, "🗑️ 已清空全部排队中的下一步指令。")
-                .await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/guard on" | "开启审批") {
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.store.config.command_guard = true;
-                let _ = guard.store.save(&self.store_path);
-            }
-            let _ = self
-                .notifier
-                .send_text(chat_id, "🛡️ 已开启终端命令手机远程审批。")
-                .await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/guard off" | "关闭审批") {
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.store.config.command_guard = false;
-                let _ = guard.store.save(&self.store_path);
-            }
-            let _ = self
-                .notifier
-                .send_text(chat_id, "✅ 已关闭终端命令手机远程审批。")
-                .await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/full" | "全文") {
-            self.send_full_context(chat_id, false, None, parent_id).await;
-            return;
-        }
-
-        if matches!(lower.as_str(), "/plan" | "计划") {
-            self.send_full_context(chat_id, true, None, parent_id).await;
-            return;
-        }
-
         let clean_parent = parent_id.map(str::trim).filter(|s| !s.is_empty());
-
-        let explicit_queue = cleaned
-            .strip_prefix("/queue ")
-            .or_else(|| cleaned.strip_prefix("排队 "))
-            .map(|s| s.trim());
-
-        if let Some(q_raw) = explicit_queue {
-            if !q_raw.is_empty() {
-                let (target_ws, q_instr, mode) = {
-                    let mut guard = self.inner.lock().unwrap();
-                    let parent_ws = clean_parent
-                        .and_then(|pid| {
-                            Self::find_session_locked(&guard, None, Some(pid), None)
-                                .map(|s| s.workspace_name)
-                        })
-                        .filter(|w| !w.is_empty() && w != "默认工作区");
-
-                    let (ws_name, instr) = if let Some(pws) = parent_ws {
-                        (pws, q_raw.to_string())
-                    } else if let Some(sp) = q_raw.find(char::is_whitespace) {
-                        let first = q_raw[..sp].trim();
-                        let rest = q_raw[sp..].trim();
-                        if !rest.is_empty() && is_workspace_token(first) {
-                            (first.to_string(), rest.to_string())
-                        } else {
-                            let latest_ws = guard
-                                .recent_sessions
-                                .front()
-                                .map(|s| s.workspace_name.clone())
-                                .filter(|w| !w.is_empty() && w != "默认工作区")
-                                .unwrap_or_default();
-                            (latest_ws, q_raw.to_string())
-                        }
-                    } else {
-                        let latest_ws = guard
-                            .recent_sessions
-                            .front()
-                            .map(|s| s.workspace_name.clone())
-                            .filter(|w| !w.is_empty() && w != "默认工作区")
-                            .unwrap_or_default();
-                        (latest_ws, q_raw.to_string())
-                    };
-
-                    Self::set_queued_instruction_locked(&mut guard, ws_name.clone(), instr.clone());
-                    Self::push_log_locked(
-                        &mut guard,
-                        "INFO",
-                        "feishu",
-                        format!(
-                            "手动存入下一步排队指令 [{}]：{}",
-                            if ws_name.is_empty() { "任意" } else { &ws_name },
-                            instr
-                        ),
-                    );
-                    (ws_name, instr, guard.store.mode)
-                };
-                let scope_lbl = if target_ws.is_empty() {
-                    "任意工作区".to_string()
-                } else {
-                    format!("工作区 `{}`", target_ws)
-                };
-                let reply = if mode == WorkMode::Remote {
-                    format!(
-                        "📌 已加入【{} 下一步指令队列】：\n「{}」\n待该工作区当前步骤一结束将自动下发执行（发 `/clear` 可取消）。",
-                        scope_lbl, q_instr
-                    )
-                } else {
-                    format!(
-                        "📌 已暂存指令至 {}：「{}」，但当前处于非值守模式，如需自动接力请发送 `/remote`。",
-                        scope_lbl, q_instr
-                    )
-                };
-                let _ = self.notifier.send_text(chat_id, &reply).await;
-                return;
-            }
-        }
-
-        // Check `@workspace_name <instruction>` explicit routing
-        let (explicit_ws, effective) = match parse_at_workspace_prefix(cleaned) {
+        let (explicit_ws, effective) = match parse_at_workspace_prefix(raw_instruction) {
             Some((ws, body)) => (Some(ws), body),
-            None => (None, cleaned.to_string()),
+            None => (None, raw_instruction.to_string()),
         };
 
-        // 1. Resolve matching pending slot (with multi-workspace ambiguity guard)
         enum PendingMatch {
             Resolved(ResolvedSlotInfo),
             Ambiguous(Vec<String>),
@@ -2136,7 +2071,7 @@ impl BridgeCoordinator {
         }
 
         let match_outcome = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if let Some(ref ws) = explicit_ws {
                 if let Some(idx) =
                     Self::find_pending_index_locked(&guard, None, None, Some(ws), false)
@@ -2254,9 +2189,8 @@ impl BridgeCoordinator {
             PendingMatch::NonePending => {}
         }
 
-        // 2. No active pending slot: check if latest conversation is currently RUNNING or IDLE
         let (ls_opt, latest_conv_id, latest_ws, mode) = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.lock_inner();
             let front = guard.recent_sessions.front();
             (
                 guard.ls_endpoint.clone(),
@@ -2286,9 +2220,8 @@ impl BridgeCoordinator {
             }
         }
 
-        // 3. AI is still running (or no LS endpoint captured yet) -> queue scoped to latest workspace
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             Self::set_queued_instruction_locked(&mut guard, latest_ws.clone(), effective.clone());
             Self::push_log_locked(
                 &mut guard,
@@ -2325,6 +2258,563 @@ impl BridgeCoordinator {
         let _ = self.notifier.send_text(chat_id, &reply).await;
     }
 
+    // ------------------------------------------------------------------
+    // Feishu Text, Image, Unsupported & Card Callback Handlers
+    // ------------------------------------------------------------------
+    async fn handle_auth_rejection(&self, chat_id: &str, auth: IncomingAuth) -> bool {
+        match auth {
+            IncomingAuth::Duplicate => false,
+            IncomingAuth::WelcomeBind(card) => {
+                let _ = self.notifier.send_card(chat_id, &card).await;
+                false
+            }
+            IncomingAuth::NeedPairing => {
+                let _ = self
+                    .notifier
+                    .send_text(chat_id, "🔒 当前客户端启用了配对码，请发送 `/bind 你的配对码` 完成绑定。")
+                    .await;
+                false
+            }
+            IncomingAuth::WrongPairing => {
+                let _ = self
+                    .notifier
+                    .send_text(chat_id, "❌ 配对码不正确，请核对桌面端设置。")
+                    .await;
+                false
+            }
+            IncomingAuth::Intruder => {
+                let _ = self
+                    .notifier
+                    .send_text(chat_id, "⛔ 当前电脑客户端已绑定其他飞书账号，拒绝操作。")
+                    .await;
+                false
+            }
+            IncomingAuth::Authorized => true,
+        }
+    }
+
+    pub async fn handle_feishu_unsupported_message(
+        &self,
+        open_id: &str,
+        chat_id: &str,
+        msg_id: &str,
+        msg_type: &str,
+    ) {
+        let auth = self.authorize_incoming_message(open_id, chat_id, msg_id, None);
+        if !self.handle_auth_rejection(chat_id, auth).await {
+            return;
+        }
+        let kind_cn = localize_msg_type(msg_type);
+        self.log(
+            "WARN",
+            "feishu",
+            format!("收到暂不支持的飞书消息类型 ({})，已向手机回复提示", msg_type),
+        );
+        let _ = self
+            .notifier
+            .send_text(
+                chat_id,
+                &format!(
+                    "ℹ️ 暂不支持直接处理「{}」消息，请发送文字、多行富文本或直接发截图图片（截图会自动传给电脑端 AI 用 read_file 查看）。",
+                    kind_cn
+                ),
+            )
+            .await;
+    }
+
+    pub async fn handle_feishu_image(
+        &self,
+        open_id: &str,
+        chat_id: &str,
+        msg_id: &str,
+        image_key: &str,
+        caption: Option<&str>,
+        parent_id: Option<&str>,
+    ) {
+        let auth = self.authorize_incoming_message(open_id, chat_id, msg_id, caption);
+        if !self.handle_auth_rejection(chat_id, auth).await {
+            return;
+        }
+
+        let (bytes, ext) = match self.notifier.download_image(msg_id, image_key).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.log("ERROR", "feishu", format!("下载手机截图失败：{}", err));
+                let _ = self
+                    .notifier
+                    .send_text(
+                        chat_id,
+                        &format!("⚠️ 接收手机截图失败（{}），请检查飞书应用权限是否包含 `im:resource` 或直接用文字描述。", err),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        let img_dir = images_store_dir(&self.store_path);
+        if let Err(e) = fs::create_dir_all(&img_dir) {
+            self.log("ERROR", "feishu", format!("创建本地图片目录失败：{}", e));
+            let _ = self
+                .notifier
+                .send_text(chat_id, &format!("⚠️ 本地保存截图目录失败：{}", e))
+                .await;
+            return;
+        }
+
+        let ts = Local::now().format("%Y%m%d_%H%M%S");
+        let short_id = &Uuid::new_v4().simple().to_string()[..6];
+        let safe_ext = if ext.chars().all(|c| c.is_ascii_alphanumeric()) && !ext.is_empty() {
+            ext
+        } else {
+            "png".to_string()
+        };
+        let img_path = img_dir.join(format!("feishu_{}_{}.{}", ts, short_id, safe_ext));
+        if let Err(e) = fs::write(&img_path, &bytes) {
+            self.log("ERROR", "feishu", format!("写入本地截图文件失败：{}", e));
+            let _ = self
+                .notifier
+                .send_text(chat_id, &format!("⚠️ 保存截图到本地失败：{}", e))
+                .await;
+            return;
+        }
+
+        let path_str = img_path.to_string_lossy().replace('\\', "/");
+        self.log("INFO", "feishu", format!("已接收手机截图并保存至 {}", path_str));
+
+        let cap = caption.map(str::trim).unwrap_or("");
+        let instruction = if cap.is_empty() {
+            format!(
+                "用户从手机飞书发送了一张截图，本地路径：{}\n请先使用 read_file 查看该截图内容，并结合当前任务继续分析或处理。",
+                path_str
+            )
+        } else if let Some((ws, body)) = parse_at_workspace_prefix(cap) {
+            format!(
+                "@{} {}\n（附带手机截图，本地路径：{}，请先使用 read_file 查看图片内容）",
+                ws, body, path_str
+            )
+        } else {
+            format!(
+                "{}\n（附带手机截图，本地路径：{}，请先使用 read_file 查看图片内容）",
+                cap, path_str
+            )
+        };
+
+        self.dispatch_user_instruction(chat_id, &instruction, parent_id)
+            .await;
+    }
+
+    pub async fn handle_feishu_text(
+        &self,
+        open_id: &str,
+        chat_id: &str,
+        text: &str,
+        msg_id: &str,
+    ) {
+        self.handle_feishu_text_with_reply(open_id, chat_id, text, msg_id, None)
+            .await;
+    }
+
+    pub async fn handle_feishu_text_with_reply(
+        &self,
+        open_id: &str,
+        chat_id: &str,
+        text: &str,
+        msg_id: &str,
+        parent_id: Option<&str>,
+    ) {
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return;
+        }
+
+        let auth = self.authorize_incoming_message(open_id, chat_id, msg_id, Some(cleaned));
+        if !self.handle_auth_rejection(chat_id, auth).await {
+            return;
+        }
+
+        self.log("INFO", "feishu", format!("收到手机飞书消息：{}", cleaned));
+        let lower = cleaned.to_lowercase();
+
+        if matches!(lower.as_str(), "/help" | "帮助" | "/status" | "状态") {
+            let card = {
+                let guard = self.lock_inner();
+                let p_desc = Self::pending_desc_locked(&guard);
+                let q_desc = Self::queued_descriptions_locked(&guard);
+                let workspaces = Self::known_workspaces_locked(&guard);
+                build_welcome_card(
+                    guard.store.mode,
+                    guard.store.config.command_guard,
+                    &p_desc,
+                    &q_desc,
+                    &workspaces,
+                )
+            };
+            let _ = self.notifier.send_card(chat_id, &card).await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/running" | "进度" | "运行状态") {
+            let (ls_opt, unique_sessions, pending_snaps, queued) = {
+                let guard = self.lock_inner();
+                let mut seen_ws = Vec::<String>::new();
+                let mut sessions = Vec::<(String, String)>::new();
+                for s in &guard.recent_sessions {
+                    if !s.conversation_id.is_empty()
+                        && !seen_ws
+                            .iter()
+                            .any(|w| w.eq_ignore_ascii_case(&s.workspace_name))
+                    {
+                        seen_ws.push(s.workspace_name.clone());
+                        sessions.push((s.workspace_name.clone(), s.conversation_id.clone()));
+                        if sessions.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+                (
+                    guard.ls_endpoint.clone(),
+                    sessions,
+                    Self::pending_snapshots_locked(&guard),
+                    guard.queued_instructions.clone(),
+                )
+            };
+
+            let mut lines = vec!["📡 Antigravity 实时运行进度：".to_string()];
+            if let Some(ls) = ls_opt {
+                if unique_sessions.is_empty() {
+                    lines.push("- 暂无已记录的活跃会话。".to_string());
+                } else {
+                    for (ws, conv_id) in unique_sessions {
+                        match self.launcher.get_conversation(&ls, &conv_id).await {
+                            Ok(meta) => {
+                                let state_lbl = localize_run_state(&meta.run_state);
+                                let sum: String = meta.summary.trim().chars().take(70).collect();
+                                let detail = if sum.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" | {}", sum)
+                                };
+                                lines.push(format!("- `{}`：{}{}", ws, state_lbl, detail));
+                            }
+                            Err(_) => {
+                                lines.push(format!("- `{}`：❔ 暂无法查询实时状态", ws));
+                            }
+                        }
+                    }
+                }
+            } else {
+                lines.push("- 暂未同步 Antigravity 本地会话服务连接，仅显示本地挂起状态。".to_string());
+            }
+
+            if !pending_snaps.is_empty() {
+                lines.push(format!(
+                    "- 挂起等待手机确认：{}",
+                    pending_snaps
+                        .iter()
+                        .map(|p| format!("`{}` ({}s)", p.workspace_name, p.waiting_seconds))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ));
+            }
+            if !queued.is_empty() {
+                lines.push(format!(
+                    "- 排队待下发：{}",
+                    queued
+                        .iter()
+                        .map(|q| format!(
+                            "[{}] {}",
+                            if q.workspace_name.is_empty() {
+                                "任意"
+                            } else {
+                                &q.workspace_name
+                            },
+                            q.instruction.chars().take(30).collect::<String>()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("；")
+                ));
+            }
+            lines.push("💡 如需紧急刹停某工作区，发送 `/cancel 工作区名`（或 `/cancel` 刹停当前任务）。".to_string());
+            let _ = self.notifier.send_text(chat_id, &lines.join("\n")).await;
+            return;
+        }
+
+        if lower == "/cancel"
+            || lower.starts_with("/cancel ")
+            || matches!(lower.as_str(), "取消任务" | "紧急停止")
+            || cleaned.starts_with("取消任务 ")
+            || cleaned.starts_with("紧急停止 ")
+        {
+            let target_arg = cleaned
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .filter(|s| !s.is_empty());
+            let target_key = target_arg.unwrap_or("*").to_string();
+
+            let released_count = {
+                let mut guard = self.lock_inner();
+                let mut released = 0usize;
+                let mut idx = 0;
+                while idx < guard.pending_slots.len() {
+                    let matches_target = target_key == "*"
+                        || guard.pending_slots[idx]
+                            .workspace_name
+                            .eq_ignore_ascii_case(&target_key);
+                    if matches_target {
+                        let slot = guard.pending_slots.remove(idx);
+                        let _ = slot.tx.send(json!({}));
+                        released += 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if target_key == "*" {
+                    guard.queued_instructions.clear();
+                } else {
+                    guard
+                        .queued_instructions
+                        .retain(|q| !q.workspace_name.eq_ignore_ascii_case(&target_key));
+                }
+                if !guard
+                    .cancel_targets
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&target_key))
+                {
+                    guard.cancel_targets.push(target_key.clone());
+                }
+                Self::push_log_locked(
+                    &mut guard,
+                    "WARN",
+                    "feishu",
+                    format!("手机下发远程中止信号 /cancel (target={})", target_key),
+                );
+                released
+            };
+
+            let target_lbl = if target_key == "*" {
+                "全部运行中工作区".to_string()
+            } else {
+                format!("工作区 `{}`", target_key)
+            };
+            let extra = if released_count > 0 {
+                format!("（已同步释放 {} 个挂起任务并清空相关排队指令）", released_count)
+            } else {
+                "（将在下一步模型调用或工具执行前自动刹停）".to_string()
+            };
+            let _ = self
+                .notifier
+                .send_text(
+                    chat_id,
+                    &format!("🛑 已对 {} 设置远程中止信号{}。", target_lbl, extra),
+                )
+                .await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/list" | "列表" | "任务列表") {
+            let summary = {
+                let guard = self.lock_inner();
+                let mut lines = vec!["📋 当前工作区与任务状态：".to_string()];
+                if guard.pending_slots.is_empty() {
+                    lines.push("- 挂起等待中：无".to_string());
+                } else {
+                    lines.push("- 挂起等待中：".to_string());
+                    for (i, p) in guard.pending_slots.iter().rev().enumerate() {
+                        lines.push(format!(
+                            "  {}. `{}` ({}, 已等 {}s)",
+                            i + 1,
+                            p.workspace_name,
+                            p.kind,
+                            p.created_at.elapsed().as_secs()
+                        ));
+                    }
+                }
+                if !guard.queued_instructions.is_empty() {
+                    lines.push("- 排队指令：".to_string());
+                    for q in &guard.queued_instructions {
+                        let target = if q.workspace_name.is_empty() {
+                            "任意工作区"
+                        } else {
+                            q.workspace_name.as_str()
+                        };
+                        lines.push(format!("  - `[{}]` {}", target, q.instruction));
+                    }
+                }
+                let known = Self::known_workspaces_locked(&guard);
+                if !known.is_empty() {
+                    lines.push(format!("- 最近工作区：{}", known.join("、")));
+                }
+                lines.push("💡 可直接在对应卡片输入框提交，或发 `@工作区名 下阶段计划` 定向执行。".to_string());
+                lines.join("\n")
+            };
+            let _ = self.notifier.send_text(chat_id, &summary).await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/remote" | "值守" | "开启值守" | "远程模式") {
+            self.set_mode(WorkMode::Remote);
+            let _ = self
+                .notifier
+                .send_text(chat_id, "📱 已切换为【远程值守模式】：电脑每完成一步都会推送并等待你的下一步指令。")
+                .await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/notify" | "仅通知" | "通知模式") {
+            self.set_mode(WorkMode::NotifyOnly);
+            let _ = self
+                .notifier
+                .send_text(chat_id, "🔔 已切换为【仅通知模式】：推送完成进度但不阻塞电脑端，可直接在卡片输入下阶段计划拉起新会话。")
+                .await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/pc" | "/pause" | "电脑" | "电脑模式" | "暂停") {
+            self.set_mode(WorkMode::Paused);
+            let _ = self
+                .notifier
+                .send_text(chat_id, "💻 已切换为【电脑前模式】：已释放挂起任务并暂停推送，离开时发 `/remote` 即可恢复。")
+                .await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/stop" | "停止" | "结束本轮") {
+            let msg = if self.release_pending() {
+                "⏸️ 已结束本轮等待，电脑停留在当前步。"
+            } else {
+                "ℹ️ 当前没有正在等待确认的任务。"
+            };
+            let _ = self.notifier.send_text(chat_id, msg).await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/clear" | "清空队列") {
+            self.clear_queued_instruction();
+            let _ = self
+                .notifier
+                .send_text(chat_id, "🗑️ 已清空全部排队中的下一步指令。")
+                .await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/guard on" | "开启审批") {
+            {
+                let mut guard = self.lock_inner();
+                guard.store.config.command_guard = true;
+                let _ = guard.store.save(&self.store_path);
+            }
+            let _ = self
+                .notifier
+                .send_text(chat_id, "🛡️ 已开启终端命令手机远程审批。")
+                .await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/guard off" | "关闭审批") {
+            {
+                let mut guard = self.lock_inner();
+                guard.store.config.command_guard = false;
+                let _ = guard.store.save(&self.store_path);
+            }
+            let _ = self
+                .notifier
+                .send_text(chat_id, "✅ 已关闭终端命令手机远程审批。")
+                .await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/full" | "全文") {
+            self.send_full_context(chat_id, false, None, parent_id).await;
+            return;
+        }
+
+        if matches!(lower.as_str(), "/plan" | "计划") {
+            self.send_full_context(chat_id, true, None, parent_id).await;
+            return;
+        }
+
+        let clean_parent = parent_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let explicit_queue = cleaned
+            .strip_prefix("/queue ")
+            .or_else(|| cleaned.strip_prefix("排队 "))
+            .map(|s| s.trim());
+
+        if let Some(q_raw) = explicit_queue {
+            if !q_raw.is_empty() {
+                let (target_ws, q_instr, mode) = {
+                    let mut guard = self.lock_inner();
+                    let parent_ws = clean_parent
+                        .and_then(|pid| {
+                            Self::find_session_locked(&guard, None, Some(pid), None)
+                                .map(|s| s.workspace_name)
+                        })
+                        .filter(|w| !w.is_empty() && w != "默认工作区");
+
+                    let (ws_name, instr) = if let Some(pws) = parent_ws {
+                        (pws, q_raw.to_string())
+                    } else if let Some(sp) = q_raw.find(char::is_whitespace) {
+                        let first = q_raw[..sp].trim();
+                        let rest = q_raw[sp..].trim();
+                        if !rest.is_empty() && is_workspace_token(first) {
+                            (first.to_string(), rest.to_string())
+                        } else {
+                            let latest_ws = guard
+                                .recent_sessions
+                                .front()
+                                .map(|s| s.workspace_name.clone())
+                                .filter(|w| !w.is_empty() && w != "默认工作区")
+                                .unwrap_or_default();
+                            (latest_ws, q_raw.to_string())
+                        }
+                    } else {
+                        let latest_ws = guard
+                            .recent_sessions
+                            .front()
+                            .map(|s| s.workspace_name.clone())
+                            .filter(|w| !w.is_empty() && w != "默认工作区")
+                            .unwrap_or_default();
+                        (latest_ws, q_raw.to_string())
+                    };
+
+                    Self::set_queued_instruction_locked(&mut guard, ws_name.clone(), instr.clone());
+                    Self::push_log_locked(
+                        &mut guard,
+                        "INFO",
+                        "feishu",
+                        format!(
+                            "手动存入下一步排队指令 [{}]：{}",
+                            if ws_name.is_empty() { "任意" } else { &ws_name },
+                            instr
+                        ),
+                    );
+                    (ws_name, instr, guard.store.mode)
+                };
+                let scope_lbl = if target_ws.is_empty() {
+                    "任意工作区".to_string()
+                } else {
+                    format!("工作区 `{}`", target_ws)
+                };
+                let reply = if mode == WorkMode::Remote {
+                    format!(
+                        "📌 已加入【{} 下一步指令队列】：\n「{}」\n待该工作区当前步骤一结束将自动下发执行（发 `/clear` 可取消）。",
+                        scope_lbl, q_instr
+                    )
+                } else {
+                    format!(
+                        "📌 已暂存指令至 {}：「{}」，但当前处于非值守模式，如需自动接力请发送 `/remote`。",
+                        scope_lbl, q_instr
+                    )
+                };
+                let _ = self.notifier.send_text(chat_id, &reply).await;
+                return;
+            }
+        }
+
+        self.dispatch_user_instruction(chat_id, cleaned, parent_id)
+            .await;
+    }
+
     pub async fn send_full_context(
         &self,
         chat_id: &str,
@@ -2332,7 +2822,8 @@ impl BridgeCoordinator {
         request_id: Option<&str>,
         card_message_id: Option<&str>,
     ) {
-        let ctx = self.inner.lock().ok().and_then(|g| {
+        let ctx = {
+            let g = self.lock_inner();
             if request_id.is_some() || card_message_id.is_some() {
                 Self::find_session_locked(&g, request_id, card_message_id, None)
                     .map(|s| s.turn_context)
@@ -2340,7 +2831,7 @@ impl BridgeCoordinator {
             } else {
                 g.last_context.clone()
             }
-        });
+        };
         let Some(ctx) = ctx else {
             let _ = self
                 .notifier
@@ -2387,7 +2878,6 @@ impl BridgeCoordinator {
         }
     }
 
-    /// Backward-compatible card callback entrypoint.
     pub fn handle_card_action(self: &Arc<Self>, open_id: &str, action_value: &Value) -> Value {
         self.handle_card_event(CardActionEvent {
             open_id: open_id.to_string(),
@@ -2396,11 +2886,9 @@ impl BridgeCoordinator {
         })
     }
 
-    /// Synchronous <1ms card callback handler satisfying Feishu's strict 3-second callback SLA.
-    /// Supports event_id idempotency, Card JSON 2.0 `form_value` + `select_static`, and in-place card updates.
     pub fn handle_card_event(self: &Arc<Self>, ev: CardActionEvent) -> Value {
         let bound_chat_id = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if !guard.store.bound_open_id.is_empty()
                 && !ev.open_id.is_empty()
                 && guard.store.bound_open_id != ev.open_id
@@ -2492,8 +2980,8 @@ impl BridgeCoordinator {
             let is_welcome_form = action_name == "submit_new_task";
             let allow_fallback = is_welcome_form && selected_workspace.is_none();
 
-            let (resolved, has_ls, session_ws) = {
-                let mut guard = self.inner.lock().unwrap();
+            let (resolved, has_ls, session_ws, session_summary, session_req_id) = {
+                let mut guard = self.lock_inner();
                 let idx = Self::find_pending_index_locked(
                     &guard,
                     req_id.as_deref(),
@@ -2504,19 +2992,26 @@ impl BridgeCoordinator {
                 let resolved = idx.map(|i| {
                     self.resolve_slot_locked(&mut guard, i, &instruction, "卡片输入继续", "feishu")
                 });
+                let sess = Self::find_session_locked(
+                    &guard,
+                    req_id.as_deref(),
+                    msg_id.as_deref(),
+                    selected_workspace.as_deref(),
+                );
                 let sess_ws = selected_workspace
                     .clone()
-                    .or_else(|| {
-                        Self::find_session_locked(
-                            &guard,
-                            req_id.as_deref(),
-                            msg_id.as_deref(),
-                            selected_workspace.as_deref(),
-                        )
-                        .map(|s| s.workspace_name)
-                    })
+                    .or_else(|| sess.as_ref().map(|s| s.workspace_name.clone()))
                     .unwrap_or_else(|| "默认工作区".to_string());
-                (resolved, guard.ls_endpoint.is_some(), sess_ws)
+                let sess_sum = sess
+                    .as_ref()
+                    .map(|s| s.turn_context.latest_response.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let sess_req = sess
+                    .as_ref()
+                    .map(|s| s.request_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| req_id.clone());
+                (resolved, guard.ls_endpoint.is_some(), sess_ws, sess_sum, sess_req)
             };
 
             if let Some(info) = resolved {
@@ -2538,6 +3033,11 @@ impl BridgeCoordinator {
                 if is_welcome_form {
                     return json!({"toast": {"type": "success", "content": "已提交！电脑正在按你的计划继续执行"}});
                 }
+                let orig = if info.original_summary.is_empty() {
+                    session_summary.as_deref()
+                } else {
+                    Some(info.original_summary.as_str())
+                };
                 let updated = build_resolved_card(
                     "✅ 已提交下阶段计划并继续执行",
                     "green",
@@ -2545,6 +3045,8 @@ impl BridgeCoordinator {
                     "已回传原会话继续执行",
                     &instruction,
                     Some("电脑端执行完成后将推送最新进展卡片"),
+                    orig,
+                    Some(&info.request_id),
                 );
                 return callback_toast_with_card(
                     "success",
@@ -2553,7 +3055,6 @@ impl BridgeCoordinator {
                 );
             }
 
-            // Task already ended -> spawn async continuation conversation launcher!
             let this = Arc::clone(self);
             let chat = bound_chat_id;
             let instr_clone = instruction.clone();
@@ -2580,6 +3081,8 @@ impl BridgeCoordinator {
                     "原回合已结束，正在自动新建 Antigravity 会话续接",
                     &instruction,
                     Some("新会话启动并完成当前步后会推送最新卡片"),
+                    session_summary.as_deref(),
+                    session_req_id.as_deref(),
                 );
                 return callback_toast_with_card(
                     "success",
@@ -2627,7 +3130,7 @@ impl BridgeCoordinator {
             return json!({"toast": {"type": "info", "content": "正在向聊天框发送完整回复与计划文档..."}});
         }
 
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         let allow_latest = req_id.is_none() && msg_id.is_none();
         let Some(idx) = Self::find_pending_index_locked(
             &guard,
@@ -2658,6 +3161,8 @@ impl BridgeCoordinator {
                     format!("手机点击卡片批准继续 ({})", slot.workspace_name),
                 );
                 let ws_name = slot.workspace_name;
+                let orig = slot.full_summary;
+                let rid = slot.request_id;
                 let _ = slot
                     .tx
                     .send(continue_json("批准当前方案/结果，请继续执行下一步计划。"));
@@ -2668,6 +3173,8 @@ impl BridgeCoordinator {
                     "已批准原计划继续推进",
                     "批准当前方案/结果，请继续执行下一步计划。",
                     Some("电脑端执行完成后将推送下一步卡片"),
+                    Some(&orig),
+                    Some(&rid),
                 );
                 callback_toast_with_card("success", "已批准！电脑正在继续执行下一步", updated)
             }
@@ -2681,6 +3188,8 @@ impl BridgeCoordinator {
                     "手机点击本轮结束",
                 );
                 let ws_name = slot.workspace_name;
+                let orig = slot.full_summary;
+                let rid = slot.request_id;
                 let _ = slot.tx.send(json!({}));
                 let updated = build_resolved_card(
                     "⏸️ 本轮任务已结束",
@@ -2689,11 +3198,15 @@ impl BridgeCoordinator {
                     "已结束等待，停留在当前步骤",
                     "",
                     Some("如需开启下阶段任务，直接在聊天框打字或引用本卡片回复即可拉起新会话"),
+                    Some(&orig),
+                    Some(&rid),
                 );
                 callback_toast_with_card("info", "已结束本轮等待，停留在当前步骤", updated)
             }
             "switch_pc" => {
                 let ws_name = guard.pending_slots[idx].workspace_name.clone();
+                let orig = guard.pending_slots[idx].full_summary.clone();
+                let rid = guard.pending_slots[idx].request_id.clone();
                 guard.store.mode = WorkMode::Paused;
                 let _ = guard.store.save(&self.store_path);
                 for slot in guard.pending_slots.drain(..) {
@@ -2706,6 +3219,8 @@ impl BridgeCoordinator {
                     "已释放挂起任务并暂停推送",
                     "",
                     Some("离开电脑时发 `/remote` 即可恢复远程值守"),
+                    Some(&orig),
+                    Some(&rid),
                 );
                 callback_toast_with_card("info", "已释放并切回电脑前模式", updated)
             }
@@ -2726,6 +3241,7 @@ impl BridgeCoordinator {
                     ans,
                 );
                 let ws_name = slot.workspace_name;
+                let orig = slot.full_summary;
                 let _ = slot.tx.send(answer_question_json(ans));
                 let updated = build_resolved_card(
                     "✅ 已提交问题回答",
@@ -2733,6 +3249,8 @@ impl BridgeCoordinator {
                     &ws_name,
                     "已将你的选择传回电脑继续执行",
                     ans,
+                    None,
+                    Some(&orig),
                     None,
                 );
                 callback_toast_with_card("success", "已提交选择！电脑继续执行中", updated)
@@ -2755,6 +3273,8 @@ impl BridgeCoordinator {
                     &ws_name,
                     "审批通过",
                     &summary,
+                    None,
+                    None,
                     None,
                 );
                 callback_toast_with_card("success", "已允许电脑执行该命令", updated)
@@ -2779,6 +3299,8 @@ impl BridgeCoordinator {
                     &ws_name,
                     "审批拒绝",
                     &summary,
+                    None,
+                    None,
                     None,
                 );
                 callback_toast_with_card("warning", "已拒绝该命令执行", updated)

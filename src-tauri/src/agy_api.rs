@@ -15,6 +15,8 @@ pub struct ConversationMeta {
     pub environment_id: Option<String>,
     pub parent_conversation_id: Option<String>,
     pub run_state: String,
+    pub summary: String,
+    pub update_time: String,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +126,16 @@ impl ConversationLauncher for HttpConversationLauncher {
             ),
             run_state: body
                 .pointer("/state/runState")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            summary: body
+                .pointer("/state/summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            update_time: body
+                .pointer("/state/updateTime")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),

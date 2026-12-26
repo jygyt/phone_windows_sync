@@ -3,13 +3,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use feishu_sync_core::agy_api::{ConversationLauncher, ConversationMeta, LaunchConversationRequest, LsEndpoint};
-use feishu_sync_core::cards::{build_ask_question_card, build_stop_card, build_welcome_card};
+use feishu_sync_core::cards::{
+    build_ask_question_card, build_resolved_card, build_stop_card, build_welcome_card,
+};
 use feishu_sync_core::config::WorkMode;
 use feishu_sync_core::coordinator::{BridgeCoordinator, CardActionEvent, Notifier};
 use feishu_sync_core::feishu_proto::{
     build_event_ack_frame, build_ping_frame, clean_feishu_text_content, decode_frame, encode_frame,
-    extract_feishu_message_text, Frame, FrameCombiner, Header, FRAME_METHOD_CONTROL,
-    FRAME_METHOD_DATA,
+    extract_feishu_image_key, extract_feishu_message_text, extract_feishu_post_images, Frame,
+    FrameCombiner, Header, FRAME_METHOD_CONTROL, FRAME_METHOD_DATA,
 };
 use feishu_sync_core::hook_client::{enrich_hook_payload_with_env, run_hook_over_tcp};
 use feishu_sync_core::http_server::spawn_local_http_server;
@@ -21,11 +23,16 @@ use tempfile::tempdir;
 struct MockNotifier {
     cards: Mutex<Vec<(String, Value)>>,
     texts: Mutex<Vec<(String, String)>>,
+    fail_cards: Mutex<bool>,
+    fake_image: Mutex<Option<(Vec<u8>, String)>>,
 }
 
 #[async_trait::async_trait]
 impl Notifier for MockNotifier {
     async fn send_card(&self, chat_id: &str, card: &Value) -> Result<String, String> {
+        if *self.fail_cards.lock().unwrap() {
+            return Err("simulated feishu card size error".to_string());
+        }
         let mut guard = self.cards.lock().unwrap();
         guard.push((chat_id.to_string(), card.clone()));
         Ok(format!("om_card_{}", guard.len()))
@@ -35,6 +42,17 @@ impl Notifier for MockNotifier {
         let mut guard = self.texts.lock().unwrap();
         guard.push((chat_id.to_string(), text.to_string()));
         Ok(format!("om_txt_{}", guard.len()))
+    }
+
+    async fn download_image(
+        &self,
+        _message_id: &str,
+        _image_key: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        if let Some(img) = self.fake_image.lock().unwrap().clone() {
+            return Ok(img);
+        }
+        Ok((b"\x89PNG\r\n\x1a\nFAKEPNG".to_vec(), "png".to_string()))
     }
 }
 
@@ -258,6 +276,10 @@ fn plugin_installer_writes_valid_manifest_and_self_contained_hook_config() {
     );
     assert_eq!(
         hooks["feishu-remote-sync"]["SessionStart"][0]["command"],
+        "agy-feishu-hook.exe"
+    );
+    assert_eq!(
+        hooks["feishu-remote-sync"]["PreInvocation"][0]["command"],
         "agy-feishu-hook.exe"
     );
 }
@@ -545,6 +567,7 @@ async fn subagent_stop_hook_returns_immediately_without_blocking_parent() {
             environment_id: None,
             parent_conversation_id: Some("conv_parent".to_string()),
             run_state: "RUN_STATE_RUNNING".to_string(),
+            ..Default::default()
         },
     );
     let coord = Arc::new(BridgeCoordinator::with_launcher(
@@ -605,6 +628,7 @@ async fn completed_task_form_and_idle_chat_launch_new_conversation_while_running
             environment_id: Some("env_default".to_string()),
             parent_conversation_id: None,
             run_state: "RUN_STATE_IDLE".to_string(),
+            ..Default::default()
         },
     );
 
@@ -673,14 +697,15 @@ async fn completed_task_form_and_idle_chat_launch_new_conversation_while_running
         .await;
     assert_eq!(launcher.launched.lock().unwrap().len(), 2);
 
-    // 3. If latest conversation is RUNNING -> queues instead of spawning duplicate conversation
+    // 3. If latest conversation (conv_new_2) is RUNNING -> queues instead of spawning duplicate conversation
     launcher.metas.lock().unwrap().insert(
-        "conv_done".to_string(),
+        "conv_new_2".to_string(),
         ConversationMeta {
             project_id: Some("proj_rust_wvp".to_string()),
             environment_id: None,
             parent_conversation_id: None,
             run_state: "RUN_STATE_RUNNING".to_string(),
+            ..Default::default()
         },
     );
     coord
@@ -1135,6 +1160,406 @@ fn transcript_artifacts_load_content_lazily_on_demand() {
         "artifact markdown body should be lazy-loaded on demand"
     );
     assert!(ctx.artifacts[0].load_content().contains("延迟读取测试"));
+}
+
+#[test]
+fn resolved_card_preserves_original_ai_summary_and_full_button() {
+    let card = build_resolved_card(
+        "✅ 已提交下阶段计划",
+        "green",
+        "rust_wvp",
+        "已回传原会话继续执行",
+        "按方案 B 实现并跑测试",
+        Some("完成后推送新卡片"),
+        Some("AI 原方案 B 摘要：重构连接池与状态机"),
+        Some("req_keep_1"),
+    );
+    assert_eq!(card["schema"], "2.0");
+    let elems = card["body"]["elements"].as_array().unwrap();
+    let panel = elems
+        .iter()
+        .find(|e| e["tag"] == "collapsible_panel")
+        .expect("resolved card must preserve original AI summary in collapsible_panel");
+    assert_eq!(panel["expanded"], false);
+    assert!(panel.to_string().contains("AI 原方案 B 摘要：重构连接池与状态机"));
+    let full_btn = elems
+        .iter()
+        .find(|e| e["tag"] == "button" && e.to_string().contains("\"send_full\""))
+        .expect("resolved card must retain send_full button when request_id is present");
+    assert!(full_btn.to_string().contains("req_keep_1"));
+}
+
+#[tokio::test]
+async fn newly_launched_conversation_is_tracked_immediately_so_followup_queues() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let launcher = Arc::new(MockLauncher::default());
+    launcher.metas.lock().unwrap().insert(
+        "conv_old".to_string(),
+        ConversationMeta {
+            project_id: Some("proj_wvp".to_string()),
+            environment_id: None,
+            parent_conversation_id: None,
+            run_state: "RUN_STATE_IDLE".to_string(),
+            summary: "旧任务已结束".to_string(),
+            update_time: "2026-12-26T07:00:00Z".to_string(),
+        },
+    );
+    launcher.metas.lock().unwrap().insert(
+        "conv_new_1".to_string(),
+        ConversationMeta {
+            project_id: Some("proj_wvp".to_string()),
+            environment_id: None,
+            parent_conversation_id: None,
+            run_state: "RUN_STATE_RUNNING".to_string(),
+            summary: "正在执行下阶段".to_string(),
+            update_time: "2026-12-26T07:05:00Z".to_string(),
+        },
+    );
+
+    let coord = Arc::new(BridgeCoordinator::with_launcher(
+        dir.path().join("config.json"),
+        notifier,
+        launcher.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+    coord.set_mode(WorkMode::NotifyOnly);
+    coord
+        .handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_old",
+            "workspacePaths": ["c:/work/rust_wvp"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "_agyEnv": {
+                "lsAddress": "localhost:62387",
+                "csrfToken": "tok_1",
+                "projectId": "proj_wvp"
+            }
+        }))
+        .await;
+
+    // Submit form -> spawns conv_new_1
+    coord.handle_card_event(CardActionEvent {
+        event_id: "ev_launch_race_1".to_string(),
+        open_id: "ou_owner".to_string(),
+        chat_id: "oc_owner".to_string(),
+        open_message_id: "om_card_2".to_string(),
+        action_name: "submit_plan_any".to_string(),
+        action_value: json!({}),
+        form_value: json!({"next_plan": "开始阶段二"}),
+        input_value: String::new(),
+    });
+    for _ in 0..50 {
+        if !launcher.launched.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1);
+
+    // Immediately send follow-up text BEFORE any hook from conv_new_1 fires!
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "顺便把日志级别调成 debug", "m_followup")
+        .await;
+
+    assert_eq!(
+        launcher.launched.lock().unwrap().len(),
+        1,
+        "follow-up message while new conversation is RUNNING must queue, not launch a duplicate"
+    );
+    let dash = coord.dashboard_state(true, "".into(), "".into());
+    assert_eq!(dash.queued_list.len(), 1);
+    assert_eq!(dash.queued_list[0].workspace_name, "rust_wvp");
+    assert_eq!(dash.queued_list[0].instruction, "顺便把日志级别调成 debug");
+}
+
+#[tokio::test]
+async fn feishu_screenshot_downloads_local_file_and_unsupported_replies_politely() {
+    assert_eq!(
+        extract_feishu_image_key("{\"image_key\":\"img_v3_abc\"}"),
+        Some("img_v3_abc".to_string())
+    );
+    let post_with_img = json!({
+        "zh_cn": {
+            "content": [
+                [{"tag": "text", "text": "看这张报错图"}],
+                [{"tag": "img", "image_key": "img_post_1"}]
+            ]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        extract_feishu_post_images(&post_with_img),
+        vec!["img_post_1".to_string()]
+    );
+
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+
+    let c1 = coord.clone();
+    let h1 = tokio::spawn(async move {
+        c1.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_img",
+            "workspacePaths": ["c:/work/jiapu-app"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))
+        .await
+    });
+    for _ in 0..50 {
+        if coord.snapshot().pending_list.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    coord
+        .handle_feishu_image(
+            "ou_owner",
+            "oc_owner",
+            "om_img_1",
+            "img_v3_abc",
+            Some("这里按钮样式错位了"),
+            None,
+        )
+        .await;
+
+    let res = h1.await.unwrap();
+    assert_eq!(res["decision"], "continue");
+    let reason = res["reason"].as_str().unwrap();
+    assert!(reason.contains("read_file"));
+    assert!(reason.contains("这里按钮样式错位了"));
+    assert!(reason.contains(".png"));
+
+    // Verify image file actually exists on disk under store_dir/images
+    let images_dir = dir.path().join("images");
+    let saved_files: Vec<_> = fs::read_dir(&images_dir)
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(saved_files.len(), 1);
+
+    // Unsupported message type gets a polite reply instead of silence
+    let texts_before = notifier.texts.lock().unwrap().len();
+    coord
+        .handle_feishu_unsupported_message("ou_owner", "oc_owner", "om_audio_1", "audio")
+        .await;
+    let texts = notifier.texts.lock().unwrap();
+    assert_eq!(texts.len(), texts_before + 1);
+    assert!(texts.last().unwrap().1.contains("暂不支持"));
+}
+
+#[tokio::test]
+async fn stop_hook_falls_back_to_plain_text_when_send_card_fails() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+
+    *notifier.fail_cards.lock().unwrap() = true;
+
+    let c1 = coord.clone();
+    let h1 = tokio::spawn(async move {
+        c1.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_fallback",
+            "workspacePaths": ["c:/work/rust_wvp"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "lastUserInput": "测试卡片降级"
+        }))
+        .await
+    });
+
+    for _ in 0..50 {
+        if coord.snapshot().pending_list.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        coord.snapshot().pending_list.len(),
+        1,
+        "Stop hook must stay pending via plain-text fallback when send_card fails"
+    );
+
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "收到降级通知，继续", "m_fb_reply")
+        .await;
+    let res = h1.await.unwrap();
+    assert_eq!(res["decision"], "continue");
+    assert!(res["reason"].as_str().unwrap().contains("收到降级通知，继续"));
+}
+
+#[tokio::test]
+async fn running_query_and_remote_cancel_terminates_next_invocation_safely() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let launcher = Arc::new(MockLauncher::default());
+    launcher.metas.lock().unwrap().insert(
+        "conv_run_1".to_string(),
+        ConversationMeta {
+            project_id: Some("proj_1".to_string()),
+            environment_id: None,
+            parent_conversation_id: None,
+            run_state: "RUN_STATE_RUNNING".to_string(),
+            summary: "正在重构网关模块".to_string(),
+            update_time: "2026-12-26T08:00:00Z".to_string(),
+        },
+    );
+
+    let coord = Arc::new(BridgeCoordinator::with_launcher(
+        dir.path().join("config.json"),
+        notifier.clone(),
+        launcher,
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+    coord.register_ls_context(
+        LsEndpoint {
+            address: "localhost:62387".to_string(),
+            csrf_token: "tok_run".to_string(),
+        },
+        Some("proj_1".to_string()),
+        Some("rust_wvp".to_string()),
+        Some("c:/work/rust_wvp".to_string()),
+        Some("conv_run_1".to_string()),
+    );
+
+    // 1. /running reports live state & summary
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "/running", "m_running_cmd")
+        .await;
+    {
+        let texts = notifier.texts.lock().unwrap();
+        let last = &texts.last().unwrap().1;
+        assert!(last.contains("rust_wvp"));
+        assert!(last.contains("运行中"));
+        assert!(last.contains("正在重构网关模块"));
+    }
+
+    // 2. /cancel rust_wvp terminates next PreInvocation of rust_wvp only
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "/cancel rust_wvp", "m_cancel_cmd")
+        .await;
+
+    // Unrelated workspace must NOT be terminated
+    let other_out = coord
+        .handle_hook_event(json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv_other",
+            "workspacePaths": ["c:/work/yz_easy_iot"]
+        }))
+        .await;
+    assert_eq!(other_out, json!({}));
+
+    // Target workspace PreInvocation MUST terminate once
+    let cancel_out = coord
+        .handle_hook_event(json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv_run_1",
+            "workspacePaths": ["c:/work/rust_wvp"]
+        }))
+        .await;
+    assert_eq!(cancel_out["terminationBehavior"], "terminate");
+    assert!(cancel_out["injectSteps"][0]["errorMessage"]["userMessage"]
+        .as_str()
+        .unwrap()
+        .contains("/cancel"));
+
+    // Subsequent PreInvocation is clean (cancel flag consumed)
+    let after_out = coord
+        .handle_hook_event(json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv_run_1",
+            "workspacePaths": ["c:/work/rust_wvp"]
+        }))
+        .await;
+    assert_eq!(after_out, json!({}));
+}
+
+#[tokio::test]
+async fn feishu_http_notifier_refreshes_expired_token_and_retries_once() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use feishu_sync_core::feishu_api::{FeishuCredentials, FeishuHttpNotifier};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let tc = token_calls.clone();
+    let sc = send_calls.clone();
+
+    let mock_feishu = Router::new()
+        .route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(move || {
+                let tc = tc.clone();
+                async move {
+                    let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({
+                        "code": 0,
+                        "tenant_access_token": format!("t_tok_{}", n),
+                        "expire": 7200
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/open-apis/im/v1/messages",
+            post(move || {
+                let sc = sc.clone();
+                async move {
+                    let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        Json(json!({
+                            "code": 99991663,
+                            "msg": "Invalid access token for authorization"
+                        }))
+                    } else {
+                        Json(json!({
+                            "code": 0,
+                            "data": { "message_id": "om_retried_ok" }
+                        }))
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_feishu).await;
+    });
+
+    let notifier = FeishuHttpNotifier::new(FeishuCredentials {
+        app_id: "cli_mock".to_string(),
+        app_secret: "sec_mock".to_string(),
+        domain: format!("http://{}", addr),
+    });
+
+    let msg_id = notifier.send_text("oc_chat", "重试测试").await.unwrap();
+    assert_eq!(msg_id, "om_retried_ok");
+    assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(send_calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]

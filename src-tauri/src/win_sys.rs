@@ -115,8 +115,8 @@ pub fn install_global_plugin(
     let manifest = json!({
         "name": PLUGIN_DIR_NAME,
         "displayName": "Feishu Sync Admin (飞书桌面联动客户端)",
-        "description": "通过 Rust + Tauri 原生飞书长连接客户端，在安卓手机飞书上实时接收 Antigravity 任务进度与计划并直接在卡片或聊天框回复指令执行下一步。",
-        "version": "0.3.0",
+        "description": "通过 Rust + Tauri 原生飞书长连接客户端，在安卓手机飞书上实时接收 Antigravity 任务进度与计划并直接在卡片或聊天框回复指令、发截图或远程刹停。",
+        "version": "0.4.0",
         "logo": "assets/logo.svg",
         "suggestedPrompts": [
             "查看当前飞书手机远程值守状态",
@@ -137,6 +137,13 @@ pub fn install_global_plugin(
         PLUGIN_DIR_NAME: {
             "enabled": true,
             "SessionStart": [
+                {
+                    "type": "command",
+                    "command": "agy-feishu-hook.exe",
+                    "timeout": 10
+                }
+            ],
+            "PreInvocation": [
                 {
                     "type": "command",
                     "command": "agy-feishu-hook.exe",

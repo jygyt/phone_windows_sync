@@ -110,7 +110,7 @@ pub fn build_welcome_card(
     };
 
     let md = format!(
-        "**当前模式**：{}\n**命令审批**：{}\n**当前挂起任务**：{}\n**排队下一步指令**：{}\n\n**手机交互方式**：\n- 在任务卡片输入框填写下阶段计划并点提交（支持多工作区互不干扰）\n- 在聊天框直接打字、长按引用某张卡片回复，或发送 `@工作区名 指令`\n- 常用口令：`/status` 状态 | `/list` 工作区列表 | `/plan` 计划全文 | `/full` 回复全文 | `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 电脑前",
+        "**当前模式**：{}\n**命令审批**：{}\n**当前挂起任务**：{}\n**排队下一步指令**：{}\n\n**手机交互方式**：\n- 在任务卡片输入框填写下阶段计划并点提交（支持多工作区互不干扰）\n- 在聊天框直接打字、**发截图给 AI 看图**、长按引用卡片回复，或发 `@工作区名 指令`\n- 常用口令：`/status` 状态 | `/running` 实时进度 | `/cancel [工作区]` 远程刹停 | `/list` 工作区列表 | `/plan` 计划全文 | `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 电脑前",
         mode.label(),
         guard_text,
         pending_desc,
@@ -378,7 +378,8 @@ pub fn build_command_guard_card(
 }
 
 /// Compact Card JSON 2.0 returned inside `card.action.trigger` callback responses to update
-/// the card in-place so users immediately see handled state and cannot double-submit.
+/// the card in-place so users immediately see handled state, cannot double-submit, AND can
+/// still expand the original AI summary or fetch the full response/plan later.
 pub fn build_resolved_card(
     title: &str,
     template: &str,
@@ -386,6 +387,8 @@ pub fn build_resolved_card(
     status_line: &str,
     detail: &str,
     extra_hint: Option<&str>,
+    original_summary: Option<&str>,
+    request_id: Option<&str>,
 ) -> Value {
     let ws = if workspace_name.is_empty() {
         "默认工作区"
@@ -406,6 +409,31 @@ pub fn build_resolved_card(
         }
     }
 
+    let mut elements = vec![json!({ "tag": "markdown", "content": lines.join("\n") })];
+
+    if let Some(orig) = original_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        let (orig_preview, _) = truncate_chars(orig, 1200);
+        elements.push(json!({
+            "tag": "collapsible_panel",
+            "expanded": false,
+            "background_color": "grey",
+            "header": {
+                "title": { "tag": "markdown", "content": "**📋 展开查看原 AI 汇报摘要**" }
+            },
+            "elements": [
+                { "tag": "markdown", "content": orig_preview }
+            ]
+        }));
+    }
+
+    if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+        elements.push(callback_button(
+            "📄 发送完整回复与计划全文",
+            json!({"action": "send_full", "request_id": req_id}),
+            "default",
+        ));
+    }
+
     json!({
         "schema": "2.0",
         "config": { "update_multi": true },
@@ -414,9 +442,7 @@ pub fn build_resolved_card(
             "template": template
         },
         "body": {
-            "elements": [
-                { "tag": "markdown", "content": lines.join("\n") }
-            ]
+            "elements": elements
         }
     })
 }

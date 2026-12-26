@@ -163,7 +163,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("main_tray")
         .menu(&menu)
         .tooltip("Feishu Sync Admin — Antigravity 手机远程联动")
         .show_menu_on_left_click(false)
@@ -206,6 +206,44 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     builder.build(app)?;
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_tip = String::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let rt = app_clone.state::<AppRuntime>();
+            let snap = rt.coord.snapshot();
+            let mode_short = match snap.mode {
+                WorkMode::Remote => "远程值守",
+                WorkMode::NotifyOnly => "仅通知",
+                WorkMode::Paused => "电脑前",
+            };
+            let ws_short = match snap.ws_state.as_str() {
+                "connected" => "飞书在线",
+                "connecting" => "飞书连接中",
+                "error" => "飞书异常",
+                _ => "待配置",
+            };
+            let tip = if snap.pending_list.is_empty() {
+                format!("Feishu Sync · {} · {}", mode_short, ws_short)
+            } else {
+                format!(
+                    "Feishu Sync · {} · {} · {} 个任务待确认",
+                    mode_short,
+                    ws_short,
+                    snap.pending_list.len()
+                )
+            };
+            if tip != last_tip {
+                if let Some(tray) = app_clone.tray_by_id("main_tray") {
+                    let _ = tray.set_tooltip(Some(&tip));
+                }
+                last_tip = tip;
+            }
+        }
+    });
+
     Ok(())
 }
 

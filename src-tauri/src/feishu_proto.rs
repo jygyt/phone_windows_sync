@@ -273,3 +273,54 @@ pub fn extract_feishu_message_text(msg_type: &str, raw_content: &str) -> Option<
         _ => None,
     }
 }
+
+pub fn extract_feishu_image_key(raw_content: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(raw_content).ok()?;
+    parsed
+        .get("image_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn extract_feishu_post_images(raw_content: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw_content) else {
+        return Vec::new();
+    };
+    let body = if parsed.get("content").is_some() {
+        &parsed
+    } else {
+        parsed
+            .get("zh_cn")
+            .or_else(|| parsed.get("en_us"))
+            .or_else(|| parsed.get("ja_jp"))
+            .or_else(|| {
+                parsed
+                    .as_object()
+                    .and_then(|map| map.values().find(|val| val.get("content").is_some()))
+            })
+            .unwrap_or(&parsed)
+    };
+    let mut keys = Vec::new();
+    if let Some(paragraphs) = body.get("content").and_then(|v| v.as_array()) {
+        for para in paragraphs {
+            let Some(elems) = para.as_array() else {
+                continue;
+            };
+            for el in elems {
+                if el.get("tag").and_then(|v| v.as_str()) == Some("img") {
+                    if let Some(k) = el
+                        .get("image_key")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        keys.push(k.to_string());
+                    }
+                }
+            }
+        }
+    }
+    keys
+}

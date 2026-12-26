@@ -23,10 +23,43 @@ pub struct FeishuHttpNotifier {
     token_cache: Mutex<Option<CachedToken>>,
 }
 
+fn is_token_invalid_code(code: i64) -> bool {
+    matches!(code, 99991661 | 99991663 | 99991664 | 99991668 | 99991671)
+}
+
+fn detect_image_ext(content_type: &str, bytes: &[u8]) -> &'static str {
+    let ct = content_type.to_lowercase();
+    if ct.contains("png") {
+        return "png";
+    }
+    if ct.contains("jpeg") || ct.contains("jpg") {
+        return "jpg";
+    }
+    if ct.contains("webp") {
+        return "webp";
+    }
+    if ct.contains("gif") {
+        return "gif";
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "jpg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp";
+    }
+    if bytes.starts_with(b"GIF8") {
+        return "gif";
+    }
+    "png"
+}
+
 impl FeishuHttpNotifier {
     pub fn new(creds: FeishuCredentials) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
         Self {
@@ -40,6 +73,10 @@ impl FeishuHttpNotifier {
         if let Ok(mut w) = self.creds.write() {
             *w = creds;
         }
+        self.invalidate_token();
+    }
+
+    fn invalidate_token(&self) {
         if let Ok(mut tc) = self.token_cache.lock() {
             *tc = None;
         }
@@ -105,40 +142,68 @@ impl FeishuHttpNotifier {
         msg_type: &str,
         content_json_str: String,
     ) -> Result<String, String> {
-        let (domain, token) = self.get_tenant_token().await?;
-        let url = format!(
-            "{}/open-apis/im/v1/messages?receive_id_type=chat_id",
-            domain
-        );
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
-            .json(&json!({
-                "receive_id": chat_id,
-                "msg_type": msg_type,
-                "content": content_json_str
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("发送飞书消息网络错误: {}", e))?;
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let (domain, token) = self.get_tenant_token().await?;
+            let url = format!(
+                "{}/open-apis/im/v1/messages?receive_id_type=chat_id",
+                domain
+            );
+            let resp = match self
+                .http
+                .post(&url)
+                .bearer_auth(token)
+                .json(&json!({
+                    "receive_id": chat_id,
+                    "msg_type": msg_type,
+                    "content": content_json_str
+                }))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("发送飞书消息网络错误: {}", e);
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
 
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析飞书发送响应失败: {}", e))?;
-        let code = body.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
-        if code != 0 {
-            let msg = body.get("msg").and_then(|m| m.as_str()).unwrap_or("unknown");
-            return Err(format!("飞书发消息失败 (code={}): {}", code, msg));
+            let status = resp.status();
+            if status.as_u16() == 401 && attempt == 0 {
+                self.invalidate_token();
+                continue;
+            }
+            if status.is_server_error() && attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析飞书发送响应失败: {}", e))?;
+            let code = body.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+            if code != 0 {
+                let msg = body.get("msg").and_then(|m| m.as_str()).unwrap_or("unknown");
+                if is_token_invalid_code(code) && attempt == 0 {
+                    self.invalidate_token();
+                    continue;
+                }
+                return Err(format!("飞书发消息失败 (code={}): {}", code, msg));
+            }
+            let msg_id = body
+                .get("data")
+                .and_then(|d| d.get("message_id"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string();
+            return Ok(msg_id);
         }
-        let msg_id = body
-            .get("data")
-            .and_then(|d| d.get("message_id"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .to_string();
-        Ok(msg_id)
+        Err(last_err)
     }
 }
 
@@ -152,5 +217,67 @@ impl Notifier for FeishuHttpNotifier {
     async fn send_text(&self, chat_id: &str, text: &str) -> Result<String, String> {
         self.send_im_message(chat_id, "text", json!({ "text": text }).to_string())
             .await
+    }
+
+    async fn download_image(
+        &self,
+        message_id: &str,
+        image_key: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let (domain, token) = self.get_tenant_token().await?;
+            let url = format!(
+                "{}/open-apis/im/v1/messages/{}/resources/{}?type=image",
+                domain, message_id, image_key
+            );
+            let resp = match self.http.get(&url).bearer_auth(token).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("下载飞书图片失败: {}", e);
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+
+            let status = resp.status();
+            if status.as_u16() == 401 && attempt == 0 {
+                self.invalidate_token();
+                continue;
+            }
+            if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if let Some(code) = v.get("code").and_then(|c| c.as_i64()) {
+                        if is_token_invalid_code(code) && attempt == 0 {
+                            self.invalidate_token();
+                            continue;
+                        }
+                    }
+                }
+                return Err(format!("下载飞书图片 HTTP {}: {}", status, txt));
+            }
+
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取飞书图片数据失败: {}", e))?
+                .to_vec();
+            if bytes.is_empty() {
+                return Err("飞书返回空图片数据".to_string());
+            }
+            let ext = detect_image_ext(&ct, &bytes).to_string();
+            return Ok((bytes, ext));
+        }
+        Err(last_err)
     }
 }

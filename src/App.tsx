@@ -393,7 +393,7 @@ export default function App() {
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-semibold leading-tight">Feishu Sync</div>
               <div className="truncate text-[11px] text-muted-foreground">
-                Antigravity 桌面端 v0.3
+                Antigravity 桌面端 v0.4
               </div>
             </div>
           )}
@@ -1141,15 +1141,16 @@ export default function App() {
                   </CardHeader>
                   <CardContent className="space-y-3 text-xs">
                     <div className="rounded-lg border p-3">
-                      <div className="font-semibold">1. 添加能力 & 开通 3 个消息权限</div>
+                      <div className="font-semibold">1. 添加能力 & 开通 4 个消息与图片权限</div>
                       <p className="mt-1 text-muted-foreground">
-                        添加「机器人」能力，并在「权限管理」搜索开通：
+                        添加「机器人」能力，并在「权限管理」搜索开通（含手机发截图给 AI 所需的 `im:resource`）：
                       </p>
                       <div className="mt-2 flex flex-wrap gap-1.5">
                         {[
                           "im:message",
                           "im:message.p2p_msg:readonly",
                           "im:message:send_as_bot",
+                          "im:resource",
                         ].map((perm) => (
                           <button
                             key={perm}
