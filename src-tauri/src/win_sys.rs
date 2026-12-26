@@ -115,8 +115,8 @@ pub fn install_global_plugin(
     let manifest = json!({
         "name": PLUGIN_DIR_NAME,
         "displayName": "Feishu Sync Admin (飞书桌面联动客户端)",
-        "description": "通过 Rust + Tauri 原生飞书长连接客户端，在安卓手机飞书上实时接收 Antigravity 任务进度与计划并直接回复指令执行下一步。",
-        "version": "0.2.0",
+        "description": "通过 Rust + Tauri 原生飞书长连接客户端，在安卓手机飞书上实时接收 Antigravity 任务进度与计划并直接在卡片或聊天框回复指令执行下一步。",
+        "version": "0.3.0",
         "logo": "assets/logo.svg",
         "suggestedPrompts": [
             "查看当前飞书手机远程值守状态",
@@ -136,6 +136,13 @@ pub fn install_global_plugin(
     let hooks_cfg = json!({
         PLUGIN_DIR_NAME: {
             "enabled": true,
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": "agy-feishu-hook.exe",
+                    "timeout": 10
+                }
+            ],
             "Stop": [
                 {
                     "type": "command",
@@ -163,7 +170,7 @@ pub fn install_global_plugin(
     )
     .map_err(|e| e.to_string())?;
 
-    let skill_md = "---\nname: feishu-sync\ndescription: 查看或切换 Windows 桌面端与安卓飞书远程值守联动状态（开启远程值守、仅通知、切回电脑前模式、发送手机测试卡片）。当用户提到“飞书同步”、“手机通知”、“远程值守”、“离开电脑”时使用。\n---\n\n# 飞书桌面客户端联动接口\n\n本地客户端监听 `http://127.0.0.1:18765`：\n- 查询状态：`GET http://127.0.0.1:18765/api/dashboard`\n- 切换模式：`POST http://127.0.0.1:18765/api/control` 请求体 `{\"action\":\"set_mode\",\"mode\":\"remote\" | \"notify_only\" | \"paused\"}`\n- 发送测试卡片：`POST http://127.0.0.1:18765/api/control` 请求体 `{\"action\":\"send_test\"}`\n";
+    let skill_md = "---\nname: feishu-sync\ndescription: 查看或切换 Windows 桌面端与安卓飞书远程值守联动状态（开启远程值守、仅通知、切回电脑前模式、发送手机测试卡片）。当用户提到“飞书同步”、“手机通知”、“远程值守”、“离开电脑”时使用。\n---\n\n# 飞书桌面客户端联动接口\n\n本地客户端监听 `http://127.0.0.1:18765`：\n- 查询状态：`GET http://127.0.0.1:18765/api/dashboard`\n- 切换模式：`POST http://127.0.0.1:18765/api/control` 请求体 `{\"action\":\"set_mode\",\"mode\":\"remote\" | \"notify_only\" | \"paused\"}`\n- 发送测试卡片：`POST http://127.0.0.1:18765/api/control` 请求体 `{\"action\":\"send_test\"}`\n- 注册当前会话接口（供任务结束后从手机拉起新会话）：`POST http://127.0.0.1:18765/api/ls_context` 请求体 `{\"ls_address\":\"$ANTIGRAVITY_LS_ADDRESS\",\"csrf_token\":\"$ANTIGRAVITY_CSRF_TOKEN\",\"project_id\":\"$ANTIGRAVITY_PROJECT_ID\",\"conversation_id\":\"$ANTIGRAVITY_CONVERSATION_ID\"}`\n";
     fs::write(skill_dir.join("SKILL.md"), skill_md).map_err(|e| e.to_string())?;
 
     let readme = "# Feishu Sync Admin 全局插件\n\n由 Rust + React (Shadcn Admin) 桌面客户端自动安装维护。原生钩子 `agy-feishu-hook.exe` 冷启动 <3ms，客户端未运行时自动无感放行。\n";

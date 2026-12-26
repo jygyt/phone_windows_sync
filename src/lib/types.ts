@@ -47,6 +47,8 @@ export interface DashboardState {
   bound_open_id: string;
   bound_chat_id: string;
   pending: PendingItem | null;
+  pending_list: PendingItem[];
+  ls_connected: boolean;
   queued_instruction: string | null;
   total_synced: number;
   total_questions: number;

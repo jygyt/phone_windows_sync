@@ -103,7 +103,7 @@ export default function App() {
   const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const [pcReply, setPcReply] = useState("");
+  const [pcReplies, setPcReplies] = useState<Record<string, string>>({});
   const [logFilter, setLogFilter] = useState<"all" | "feishu" | "hook" | "error">("all");
   const [logQuery, setLogQuery] = useState("");
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
@@ -315,7 +315,7 @@ export default function App() {
           id: "overview",
           label: "总览仪表盘",
           icon: <LayoutDashboard className="h-4 w-4" />,
-          count: state?.pending ? 1 : 0,
+          count: state?.pending_list?.length ?? (state?.pending ? 1 : 0),
         },
         {
           id: "logs",
@@ -392,7 +392,7 @@ export default function App() {
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-semibold leading-tight">Feishu Sync</div>
               <div className="truncate text-[11px] text-muted-foreground">
-                Antigravity 桌面端 v0.2
+                Antigravity 桌面端 v0.3
               </div>
             </div>
           )}
@@ -632,7 +632,8 @@ export default function App() {
                         {state.plugin_installed ? "全局钩子已就绪" : "插件待安装"}
                       </div>
                       <p className="mt-1 text-[11px] text-muted-foreground">
-                        系统防休眠：{state.config.prevent_sleep ? "已开启" : "已关闭"}
+                        系统防休眠：{state.config.prevent_sleep ? "已开启" : "已关闭"} · 新会话续接：
+                        {state.ls_connected ? "已就绪" : "待钩子同步"}
                       </p>
                     </CardContent>
                   </Card>
@@ -656,62 +657,89 @@ export default function App() {
                   </Card>
                 </div>
 
-                {/* Active Pending Action or Queue Status */}
-                {state.pending ? (
-                  <Card className="border-primary/50 shadow-md">
-                    <CardHeader className="pb-3">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <Badge variant="warning">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            等待手机飞书指令中 ({state.pending.waiting_seconds}s)
-                          </Badge>
-                          <span className="font-mono text-xs text-muted-foreground">
-                            工作区：{state.pending.workspace_name}
-                          </span>
-                        </div>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={async () => {
-                            const m = await bridgeApi.releasePending();
-                            notify(m);
-                            fetchState();
-                          }}
-                        >
-                          释放回电脑端
-                        </Button>
-                      </div>
-                      <CardTitle className="pt-1 text-sm">
-                        当前正在等待确认（可在安卓飞书直接回复，也可在下方直接下发指令）
-                      </CardTitle>
-                    </CardHeader>
-                    <CardContent className="space-y-3">
-                      <div className="max-h-32 overflow-y-auto rounded-lg border bg-muted/40 p-3 text-xs leading-relaxed">
-                        {state.pending.summary || "AI 已完成当前步骤，等待下一步计划指令。"}
-                      </div>
-                      <div className="flex gap-2">
-                        <Input
-                          value={pcReply}
-                          onChange={(e) => setPcReply(e.target.value)}
-                          placeholder="在此输入下一步指令（留空点击右侧按钮即默认“批准并继续执行下一步”）..."
-                        />
-                        <Button
-                          onClick={async () => {
-                            const text =
-                              pcReply.trim() || "批准当前方案/结果，请继续执行下一步计划。";
-                            const m = await bridgeApi.resolvePendingWithText(text);
-                            setPcReply("");
-                            notify(m);
-                            fetchState();
-                          }}
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                          批准并继续
-                        </Button>
-                      </div>
-                    </CardContent>
-                  </Card>
+                {/* Active Pending Actions (multi-workspace) or Queue Status */}
+                {(state.pending_list?.length ? state.pending_list : state.pending ? [state.pending] : [])
+                  .length > 0 ? (
+                  <div className="space-y-3">
+                    {(state.pending_list?.length
+                      ? state.pending_list
+                      : state.pending
+                      ? [state.pending]
+                      : []
+                    ).map((item) => {
+                      const replyVal = pcReplies[item.request_id] ?? "";
+                      return (
+                        <Card key={item.request_id} className="border-primary/50 shadow-md">
+                          <CardHeader className="pb-3">
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center gap-2">
+                                <Badge variant="warning">
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                  等待手机飞书指令中 ({item.waiting_seconds}s)
+                                </Badge>
+                                <span className="font-mono text-xs text-muted-foreground">
+                                  工作区：{item.workspace_name}
+                                </span>
+                                <Badge variant="outline">{item.kind}</Badge>
+                              </div>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={async () => {
+                                  const m = await bridgeApi.releasePending(item.request_id);
+                                  notify(m);
+                                  fetchState();
+                                }}
+                              >
+                                释放回电脑端
+                              </Button>
+                            </div>
+                            <CardTitle className="pt-1 text-sm">
+                              当前正在等待确认（可在飞书卡片输入框填写计划，或在下方直接下发）
+                            </CardTitle>
+                          </CardHeader>
+                          <CardContent className="space-y-3">
+                            <div className="max-h-32 overflow-y-auto rounded-lg border bg-muted/40 p-3 text-xs leading-relaxed">
+                              {item.summary || "AI 已完成当前步骤，等待下一步计划指令。"}
+                            </div>
+                            <div className="flex gap-2">
+                              <Input
+                                value={replyVal}
+                                onChange={(e) =>
+                                  setPcReplies((prev) => ({
+                                    ...prev,
+                                    [item.request_id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="在此输入下一步计划（留空点击右侧按钮即默认“批准并继续执行下一步”）..."
+                              />
+                              <Button
+                                onClick={async () => {
+                                  const text =
+                                    replyVal.trim() ||
+                                    "批准当前方案/结果，请继续执行下一步计划。";
+                                  const m = await bridgeApi.resolvePendingWithText(
+                                    text,
+                                    item.request_id
+                                  );
+                                  setPcReplies((prev) => {
+                                    const next = { ...prev };
+                                    delete next[item.request_id];
+                                    return next;
+                                  });
+                                  notify(m);
+                                  fetchState();
+                                }}
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                                批准并继续
+                              </Button>
+                            </div>
+                          </CardContent>
+                        </Card>
+                      );
+                    })}
+                  </div>
                 ) : state.queued_instruction ? (
                   <Card className="border-emerald-500/30 bg-emerald-500/5">
                     <CardContent className="flex items-center justify-between gap-4 p-4">

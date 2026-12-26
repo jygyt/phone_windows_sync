@@ -70,8 +70,8 @@ async fn send_test_card(rt: State<'_, AppRuntime>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn release_pending_task(rt: State<'_, AppRuntime>) -> String {
-    if rt.coord.release_pending() {
+fn release_pending_task(request_id: Option<String>, rt: State<'_, AppRuntime>) -> String {
+    if rt.coord.release_pending_by_id(request_id.as_deref()) {
         "已释放当前挂起任务回电脑端".to_string()
     } else {
         "当前没有正在挂起等待的任务".to_string()
@@ -79,8 +79,15 @@ fn release_pending_task(rt: State<'_, AppRuntime>) -> String {
 }
 
 #[tauri::command]
-fn resolve_pending_from_pc(instruction: String, rt: State<'_, AppRuntime>) -> String {
-    if rt.coord.resolve_pending_with_instruction(&instruction) {
+fn resolve_pending_from_pc(
+    instruction: String,
+    request_id: Option<String>,
+    rt: State<'_, AppRuntime>,
+) -> String {
+    if rt
+        .coord
+        .resolve_pending_by_id(request_id.as_deref(), &instruction)
+    {
         "已下发下一步指令至当前电脑会话".to_string()
     } else {
         "当前没有等待确认的任务".to_string()

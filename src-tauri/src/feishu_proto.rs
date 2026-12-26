@@ -174,6 +174,19 @@ impl FrameCombiner {
     }
 }
 
+fn strip_feishu_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("@_user_") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + "@_user_".len()..];
+        let digits_len = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        rest = after[digits_len..].trim_start();
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 pub fn clean_feishu_text_content(raw_content: &str) -> String {
     if raw_content.is_empty() {
         return String::new();
@@ -187,15 +200,76 @@ pub fn clean_feishu_text_content(raw_content: &str) -> String {
         raw_content.to_string()
     };
 
-    // Strip leading/inline `@_user_1` mention placeholders
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(idx) = rest.find("@_user_") {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx + "@_user_".len()..];
-        let digits_len = after.chars().take_while(|c| c.is_ascii_digit()).count();
-        rest = after[digits_len..].trim_start();
+    strip_feishu_mentions(&text)
+}
+
+fn extract_post_body(body: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(title) = body.get("title").and_then(|v| v.as_str()) {
+        let t = title.trim();
+        if !t.is_empty() {
+            lines.push(t.to_string());
+        }
     }
-    out.push_str(rest);
-    out.trim().to_string()
+    if let Some(paragraphs) = body.get("content").and_then(|v| v.as_array()) {
+        for para in paragraphs {
+            let Some(elems) = para.as_array() else {
+                continue;
+            };
+            let mut line = String::new();
+            for el in elems {
+                let tag = el.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                match tag {
+                    "text" | "a" | "md" | "code_block" => {
+                        if let Some(t) = el.get("text").and_then(|v| v.as_str()) {
+                            line.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let cleaned = strip_feishu_mentions(&line);
+            if !cleaned.is_empty() {
+                lines.push(cleaned);
+            }
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+pub fn extract_feishu_message_text(msg_type: &str, raw_content: &str) -> Option<String> {
+    match msg_type {
+        "text" => {
+            let cleaned = clean_feishu_text_content(raw_content);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        "post" => {
+            let parsed = serde_json::from_str::<Value>(raw_content).ok()?;
+            let body = if parsed.get("content").is_some() {
+                &parsed
+            } else {
+                parsed
+                    .get("zh_cn")
+                    .or_else(|| parsed.get("en_us"))
+                    .or_else(|| parsed.get("ja_jp"))
+                    .or_else(|| {
+                        parsed
+                            .as_object()
+                            .and_then(|map| map.values().find(|val| val.get("content").is_some()))
+                    })
+                    .unwrap_or(&parsed)
+            };
+            let text = extract_post_body(body);
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => None,
+    }
 }

@@ -2,14 +2,16 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use feishu_sync_core::cards::{build_ask_question_card, build_stop_card};
+use feishu_sync_core::agy_api::{ConversationLauncher, ConversationMeta, LaunchConversationRequest, LsEndpoint};
+use feishu_sync_core::cards::{build_ask_question_card, build_stop_card, build_welcome_card};
 use feishu_sync_core::config::WorkMode;
-use feishu_sync_core::coordinator::{BridgeCoordinator, Notifier};
+use feishu_sync_core::coordinator::{BridgeCoordinator, CardActionEvent, Notifier};
 use feishu_sync_core::feishu_proto::{
     build_event_ack_frame, build_ping_frame, clean_feishu_text_content, decode_frame, encode_frame,
-    Frame, FrameCombiner, Header, FRAME_METHOD_CONTROL, FRAME_METHOD_DATA,
+    extract_feishu_message_text, Frame, FrameCombiner, Header, FRAME_METHOD_CONTROL,
+    FRAME_METHOD_DATA,
 };
-use feishu_sync_core::hook_client::run_hook_over_tcp;
+use feishu_sync_core::hook_client::{enrich_hook_payload_with_env, run_hook_over_tcp};
 use feishu_sync_core::http_server::spawn_local_http_server;
 use feishu_sync_core::transcript::{extract_turn_context, strip_user_request_tags};
 use serde_json::{json, Value};
@@ -254,6 +256,561 @@ fn plugin_installer_writes_valid_manifest_and_self_contained_hook_config() {
         hooks["feishu-remote-sync"]["Stop"][0]["command"],
         "agy-feishu-hook.exe"
     );
+    assert_eq!(
+        hooks["feishu-remote-sync"]["SessionStart"][0]["command"],
+        "agy-feishu-hook.exe"
+    );
+}
+
+#[derive(Default)]
+struct MockLauncher {
+    metas: Mutex<std::collections::HashMap<String, ConversationMeta>>,
+    launched: Mutex<Vec<(LsEndpoint, LaunchConversationRequest)>>,
+}
+
+#[async_trait::async_trait]
+impl ConversationLauncher for MockLauncher {
+    async fn get_conversation(
+        &self,
+        _ls: &LsEndpoint,
+        conversation_id: &str,
+    ) -> Result<ConversationMeta, String> {
+        let guard = self.metas.lock().unwrap();
+        Ok(guard.get(conversation_id).cloned().unwrap_or_default())
+    }
+
+    async fn create_conversation(
+        &self,
+        ls: &LsEndpoint,
+        req: LaunchConversationRequest,
+    ) -> Result<String, String> {
+        let mut guard = self.launched.lock().unwrap();
+        guard.push((ls.clone(), req));
+        Ok(format!("conv_new_{}", guard.len()))
+    }
+}
+
+#[test]
+fn stop_cards_include_v2_form_input_in_both_remote_and_notify_only_modes() {
+    for waiting in [true, false] {
+        let card = build_stop_card(
+            "req_abc123",
+            "rust_wvp",
+            "完成阶段一",
+            "阶段一全部测试通过",
+            &["plan.md".to_string()],
+            waiting,
+        );
+        assert_eq!(card["schema"], "2.0");
+        let elements = card["body"]["elements"].as_array().unwrap();
+        let form = elements
+            .iter()
+            .find(|el| el["tag"] == "form")
+            .expect("stop card must contain a top-level form container");
+        let form_els = form["elements"].as_array().unwrap();
+        let input = form_els
+            .iter()
+            .find(|el| el["tag"] == "input" && el["name"] == "next_plan")
+            .expect("form must include next_plan input");
+        assert_eq!(input["input_type"], "multiline_text");
+        let submit_btn = form_els
+            .iter()
+            .find(|el| el["tag"] == "button" && el["form_action_type"] == "submit")
+            .expect("form must include form_action_type=submit button");
+        assert_eq!(submit_btn["name"], "submit_plan_req_abc123");
+        assert!(
+            submit_btn.get("behaviors").is_none(),
+            "form submit button in Card JSON 2.0 must not set conflicting behaviors"
+        );
+    }
+
+    let ask_card = build_ask_question_card(
+        "req_q1",
+        "demo",
+        &[json!({"question": "选方案？", "options": ["方案A", "方案B"]})],
+    );
+    let ask_form = ask_card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|el| el["tag"] == "form")
+        .expect("ask_question card should contain custom answer form");
+    assert!(ask_form["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|el| el["tag"] == "input" && el["name"] == "custom_answer"));
+
+    let welcome = build_welcome_card(WorkMode::Remote, false, "无", None);
+    assert!(welcome["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|el| el["tag"] == "form"));
+}
+
+#[test]
+fn feishu_message_extractor_handles_text_and_post_rich_text() {
+    assert_eq!(
+        extract_feishu_message_text("text", "{\"text\":\"@_user_1 继续执行阶段二\"}"),
+        Some("继续执行阶段二".to_string())
+    );
+
+    let post_zh = json!({
+        "zh_cn": {
+            "title": "下阶段计划",
+            "content": [
+                [
+                    {"tag": "text", "text": "1. 优化卡片输入框"},
+                    {"tag": "a", "text": "参考文档", "href": "https://example.com"}
+                ],
+                [
+                    {"tag": "at", "user_id": "ou_bot", "user_name": "bot"},
+                    {"tag": "text", "text": "2. 跑通所有单元测试"}
+                ]
+            ]
+        }
+    })
+    .to_string();
+    let extracted = extract_feishu_message_text("post", &post_zh).unwrap();
+    assert!(extracted.contains("下阶段计划"));
+    assert!(extracted.contains("1. 优化卡片输入框"));
+    assert!(extracted.contains("2. 跑通所有单元测试"));
+
+    let post_flat = json!({
+        "title": "",
+        "content": [[{"tag": "text", "text": "直接继续执行"}]]
+    })
+    .to_string();
+    assert_eq!(
+        extract_feishu_message_text("post", &post_flat),
+        Some("直接继续执行".to_string())
+    );
+    assert_eq!(extract_feishu_message_text("image", "{}"), None);
+}
+
+#[test]
+fn hook_payload_enrichment_injects_documented_antigravity_env() {
+    let raw = json!({"hookEventName": "Stop", "conversationId": "conv_1"}).to_string();
+    let enriched = enrich_hook_payload_with_env(&raw, |key| match key {
+        "ANTIGRAVITY_LS_ADDRESS" => Some("localhost:62387".to_string()),
+        "ANTIGRAVITY_CSRF_TOKEN" => Some("tok_123".to_string()),
+        "ANTIGRAVITY_PROJECT_ID" => Some("proj_abc".to_string()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some("conv_1".to_string()),
+        "ANTIGRAVITY_ROOT_CONVERSATION_ID" => Some("conv_1".to_string()),
+        _ => None,
+    });
+    let parsed: Value = serde_json::from_str(&enriched).unwrap();
+    assert_eq!(parsed["hookEventName"], "Stop");
+    assert_eq!(parsed["_agyEnv"]["lsAddress"], "localhost:62387");
+    assert_eq!(parsed["_agyEnv"]["csrfToken"], "tok_123");
+    assert_eq!(parsed["_agyEnv"]["projectId"], "proj_abc");
+    assert_eq!(parsed["_agyEnv"]["rootConversationId"], "conv_1");
+}
+
+#[tokio::test]
+async fn multi_workspace_pending_slots_do_not_overwrite_and_route_by_form_and_quote() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+
+    let c1 = coord.clone();
+    let h1 = tokio::spawn(async move {
+        c1.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_a",
+            "workspacePaths": ["c:/work/rust_wvp"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "lastUserInput": "实现模块 A"
+        }))
+        .await
+    });
+
+    for _ in 0..50 {
+        if coord.snapshot().pending_list.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let c2 = coord.clone();
+    let h2 = tokio::spawn(async move {
+        c2.handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_b",
+            "workspacePaths": ["c:/work/yz_easy_iot"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "lastUserInput": "实现模块 B"
+        }))
+        .await
+    });
+
+    for _ in 0..50 {
+        if coord.snapshot().pending_list.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let snap = coord.snapshot();
+    assert_eq!(snap.pending_list.len(), 2, "second workspace must NOT kill first workspace pending slot");
+    let slot_a = snap
+        .pending_list
+        .iter()
+        .find(|p| p.workspace_name == "rust_wvp")
+        .unwrap()
+        .clone();
+    let slot_b = snap
+        .pending_list
+        .iter()
+        .find(|p| p.workspace_name == "yz_easy_iot")
+        .unwrap()
+        .clone();
+
+    // Submit form directly on Workspace A's card
+    let toast = coord.handle_card_event(CardActionEvent {
+        open_id: "ou_owner".to_string(),
+        chat_id: "oc_owner".to_string(),
+        open_message_id: String::new(),
+        action_name: format!("submit_plan_{}", slot_a.request_id),
+        action_value: json!({}),
+        form_value: json!({"next_plan": "继续实现 rust_wvp 阶段二"}),
+        input_value: String::new(),
+    });
+    assert_eq!(toast["toast"]["type"], "success");
+
+    let res_a = h1.await.unwrap();
+    assert_eq!(res_a["decision"], "continue");
+    assert!(res_a["reason"]
+        .as_str()
+        .unwrap()
+        .contains("继续实现 rust_wvp 阶段二"));
+
+    // Workspace B must STILL be pending!
+    assert_eq!(coord.snapshot().pending_list.len(), 1);
+    assert_eq!(coord.snapshot().pending_list[0].request_id, slot_b.request_id);
+
+    // Quote/reply to Workspace B's card message id (om_card_3: welcome=1, card_a=2, card_b=3)
+    coord
+        .handle_feishu_text_with_reply(
+            "ou_owner",
+            "oc_owner",
+            "请开始修复 yz_easy_iot 表单校验",
+            "m_quote_b",
+            Some("om_card_3"),
+        )
+        .await;
+
+    let res_b = h2.await.unwrap();
+    assert_eq!(res_b["decision"], "continue");
+    assert!(res_b["reason"]
+        .as_str()
+        .unwrap()
+        .contains("请开始修复 yz_easy_iot 表单校验"));
+    assert!(coord.snapshot().pending_list.is_empty());
+}
+
+#[tokio::test]
+async fn subagent_stop_hook_returns_immediately_without_blocking_parent() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let launcher = Arc::new(MockLauncher::default());
+    launcher.metas.lock().unwrap().insert(
+        "conv_sub_2".to_string(),
+        ConversationMeta {
+            project_id: Some("proj_1".to_string()),
+            environment_id: None,
+            parent_conversation_id: Some("conv_parent".to_string()),
+            run_state: "RUN_STATE_RUNNING".to_string(),
+        },
+    );
+    let coord = Arc::new(BridgeCoordinator::with_launcher(
+        dir.path().join("config.json"),
+        notifier.clone(),
+        launcher.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+    let initial_cards = notifier.cards.lock().unwrap().len();
+
+    // Case 1: detected via _agyEnv.rootConversationId != conversationId
+    let out1 = coord
+        .handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_sub_1",
+            "workspacePaths": ["c:/work/yz_easy_iot"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "_agyEnv": {
+                "conversationId": "conv_sub_1",
+                "rootConversationId": "conv_parent"
+            }
+        }))
+        .await;
+    assert_eq!(out1, json!({}));
+
+    // Case 2: detected via GetConversation parentConversationId
+    let out2 = coord
+        .handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_sub_2",
+            "workspacePaths": ["c:/work/yz_easy_iot"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "_agyEnv": {
+                "lsAddress": "localhost:62387",
+                "csrfToken": "tok_xyz"
+            }
+        }))
+        .await;
+    assert_eq!(out2, json!({}));
+
+    assert!(coord.snapshot().pending_list.is_empty());
+    assert_eq!(notifier.cards.lock().unwrap().len(), initial_cards);
+}
+
+#[tokio::test]
+async fn completed_task_form_and_idle_chat_launch_new_conversation_while_running_queues() {
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let launcher = Arc::new(MockLauncher::default());
+    launcher.metas.lock().unwrap().insert(
+        "conv_done".to_string(),
+        ConversationMeta {
+            project_id: Some("proj_rust_wvp".to_string()),
+            environment_id: Some("env_default".to_string()),
+            parent_conversation_id: None,
+            run_state: "RUN_STATE_IDLE".to_string(),
+        },
+    );
+
+    let coord = Arc::new(BridgeCoordinator::with_launcher(
+        dir.path().join("config.json"),
+        notifier.clone(),
+        launcher.clone(),
+    ));
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "你好", "m_bind")
+        .await;
+    coord.set_mode(WorkMode::NotifyOnly);
+
+    // Stop hook in NotifyOnly mode finishes immediately (no pending slot)
+    let out = coord
+        .handle_hook_event(json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv_done",
+            "workspacePaths": ["c:/work/rust_wvp"],
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "modelName": "pro",
+            "lastUserInput": "完成 T10 节点调度",
+            "_agyEnv": {
+                "lsAddress": "localhost:62387",
+                "csrfToken": "tok_live",
+                "projectId": "proj_rust_wvp",
+                "conversationId": "conv_done",
+                "rootConversationId": "conv_done"
+            }
+        }))
+        .await;
+    assert_eq!(out, json!({}));
+    assert!(coord.snapshot().pending_list.is_empty());
+
+    // 1. User submits next-phase plan directly on the completed NotifyOnly card (om_card_2)
+    let toast = coord.handle_card_event(CardActionEvent {
+        open_id: "ou_owner".to_string(),
+        chat_id: "oc_owner".to_string(),
+        open_message_id: "om_card_2".to_string(),
+        action_name: "submit_plan_any".to_string(),
+        action_value: json!({}),
+        form_value: json!({"next_plan": "开始实施 T11 监控告警模块"}),
+        input_value: String::new(),
+    });
+    assert_eq!(toast["toast"]["type"], "success");
+
+    for _ in 0..50 {
+        if !launcher.launched.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let launched = launcher.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].0.address, "localhost:62387");
+        assert_eq!(launched[0].1.project_id.as_deref(), Some("proj_rust_wvp"));
+        assert!(launched[0].1.prompt_text.contains("开始实施 T11 监控告警模块"));
+    }
+
+    // 2. User types directly in chat while latest conversation is IDLE -> launches new conversation
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "顺便补一份接口文档", "m_idle_txt")
+        .await;
+    assert_eq!(launcher.launched.lock().unwrap().len(), 2);
+
+    // 3. If latest conversation is RUNNING -> queues instead of spawning duplicate conversation
+    launcher.metas.lock().unwrap().insert(
+        "conv_done".to_string(),
+        ConversationMeta {
+            project_id: Some("proj_rust_wvp".to_string()),
+            environment_id: None,
+            parent_conversation_id: None,
+            run_state: "RUN_STATE_RUNNING".to_string(),
+        },
+    );
+    coord
+        .handle_feishu_text("ou_owner", "oc_owner", "等跑完后再运行 clippy", "m_running_txt")
+        .await;
+    assert_eq!(launcher.launched.lock().unwrap().len(), 2);
+    assert_eq!(
+        coord.dashboard_state(true, "".into(), "".into()).queued_instruction.as_deref(),
+        Some("等跑完后再运行 clippy")
+    );
+}
+
+#[tokio::test]
+async fn http_conversation_launcher_sends_connect_protocol_headers_and_ls_context_api_works() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use feishu_sync_core::agy_api::HttpConversationLauncher;
+    use tokio::net::TcpListener;
+
+    let captured = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+    let cap_get = captured.clone();
+    let cap_create = captured.clone();
+
+    let mock_ls = Router::new()
+        .route(
+            "/product.v1.ConversationService/GetConversation",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let cap = cap_get.clone();
+                async move {
+                    let csrf = headers
+                        .get("x-antigravity-csrf-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let proto = headers
+                        .get("connect-protocol-version")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    cap.lock()
+                        .unwrap()
+                        .push((format!("get:{}:{}", proto, csrf), body.to_string(), body));
+                    Json(json!({
+                        "id": "conv_live_1",
+                        "metadata": {
+                            "projectId": "proj_live_1",
+                            "environmentId": "env_live_1"
+                        },
+                        "state": { "runState": "RUN_STATE_IDLE" }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/product.v1.ConversationService/CreateConversation",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let cap = cap_create.clone();
+                async move {
+                    let csrf = headers
+                        .get("x-antigravity-csrf-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let proto = headers
+                        .get("connect-protocol-version")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    cap.lock()
+                        .unwrap()
+                        .push((format!("create:{}:{}", proto, csrf), body.to_string(), body));
+                    Json(json!({ "conversation": { "id": "conv_created_99" } }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ls_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_ls).await;
+    });
+
+    let launcher = HttpConversationLauncher::new();
+    let ep = LsEndpoint {
+        address: ls_addr.to_string(),
+        csrf_token: "csrf_secret_99".to_string(),
+    };
+
+    let meta = launcher.get_conversation(&ep, "conv_live_1").await.unwrap();
+    assert_eq!(meta.project_id.as_deref(), Some("proj_live_1"));
+    assert_eq!(meta.environment_id.as_deref(), Some("env_live_1"));
+    assert_eq!(meta.run_state, "RUN_STATE_IDLE");
+
+    let new_id = launcher
+        .create_conversation(
+            &ep,
+            LaunchConversationRequest {
+                project_id: Some("proj_live_1".to_string()),
+                environment_id: Some("env_live_1".to_string()),
+                title: Some("测试续接".to_string()),
+                model: Some("auto".to_string()),
+                prompt_text: "继续执行第三阶段".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_id, "conv_created_99");
+
+    let log = captured.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].0, "get:1:csrf_secret_99");
+    assert_eq!(log[1].0, "create:1:csrf_secret_99");
+    assert_eq!(log[1].2["projectId"], "proj_live_1");
+    assert_eq!(log[1].2["environmentId"], "env_live_1");
+    assert!(log[1].2.get("model").is_none(), "auto model should be omitted");
+    assert_eq!(log[1].2["prompt"][0]["text"], "继续执行第三阶段");
+
+    // Also verify POST /api/ls_context updates dashboard ls_connected
+    let dir = tempdir().unwrap();
+    let notifier = Arc::new(MockNotifier::default());
+    let coord = Arc::new(BridgeCoordinator::new(
+        dir.path().join("config.json"),
+        notifier,
+    ));
+    let (bridge_addr, shutdown_tx) = spawn_local_http_server("127.0.0.1:0", coord.clone(), None)
+        .await
+        .unwrap();
+    assert!(!coord.dashboard_state(true, "".into(), "".into()).ls_connected);
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/api/ls_context", bridge_addr))
+        .json(&json!({
+            "ls_address": ls_addr.to_string(),
+            "csrf_token": "csrf_secret_99",
+            "project_id": "proj_live_1",
+            "workspace_name": "phone_windows_sync"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    assert!(coord.dashboard_state(true, "".into(), "".into()).ls_connected);
+
+    let _ = shutdown_tx.send(());
 }
 
 #[test]

@@ -7,12 +7,12 @@ use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 
-use crate::coordinator::BridgeCoordinator;
+use crate::coordinator::{BridgeCoordinator, CardActionEvent};
 use crate::feishu_api::FeishuCredentials;
 use crate::feishu_proto::{
-    build_event_ack_frame, build_ping_frame, clean_feishu_text_content, decode_frame, encode_frame,
-    FrameCombiner, FRAME_METHOD_CONTROL, FRAME_METHOD_DATA, HEADER_MESSAGE_ID, HEADER_SEQ,
-    HEADER_SUM, HEADER_TYPE,
+    build_event_ack_frame, build_ping_frame, decode_frame, encode_frame,
+    extract_feishu_message_text, FrameCombiner, FRAME_METHOD_CONTROL, FRAME_METHOD_DATA,
+    HEADER_MESSAGE_ID, HEADER_SEQ, HEADER_SUM, HEADER_TYPE,
 };
 
 pub struct FeishuWsController {
@@ -152,6 +152,7 @@ async fn ws_supervisor_loop(
         let mut combiner = FrameCombiner::new();
         let mut ping_ticker = tokio::time::interval(Duration::from_secs(ping_sec));
         ping_ticker.tick().await; // skip immediate tick
+        let mut last_activity = Instant::now();
 
         let mut reload_triggered = false;
         loop {
@@ -165,6 +166,19 @@ async fn ws_supervisor_loop(
                     break;
                 }
                 _ = ping_ticker.tick() => {
+                    let stale_limit = Duration::from_secs(ping_sec.saturating_mul(2).saturating_add(30));
+                    if last_activity.elapsed() > stale_limit {
+                        coord.log(
+                            "WARN",
+                            "feishu",
+                            format!(
+                                "飞书长连接超过 {}s 未收到心跳响应，判定假在线并主动重连",
+                                last_activity.elapsed().as_secs()
+                            ),
+                        );
+                        let _ = sink.close().await;
+                        break;
+                    }
                     let ping_bytes = encode_frame(&build_ping_frame(service_id));
                     if let Err(e) = sink.send(WsMessage::Binary(ping_bytes)).await {
                         coord.log("WARN", "feishu", format!("飞书心跳发送断开，准备重连: {}", e));
@@ -183,6 +197,7 @@ async fn ws_supervisor_loop(
                             break;
                         }
                     };
+                    last_activity = Instant::now();
 
                     if let WsMessage::Binary(bin) = msg {
                         let Ok(frame) = decode_frame(&bin) else {
@@ -240,6 +255,13 @@ async fn ws_supervisor_loop(
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("")
                                             .to_string();
+                                        let parent_id = ev_json
+                                            .pointer("/event/message/parent_id")
+                                            .or_else(|| ev_json.pointer("/event/message/root_id"))
+                                            .and_then(|v| v.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| s.to_string());
                                         let im_type = ev_json
                                             .pointer("/event/message/message_type")
                                             .and_then(|v| v.as_str())
@@ -249,19 +271,52 @@ async fn ws_supervisor_loop(
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
 
-                                        if im_type == "text" {
-                                            let text = clean_feishu_text_content(raw_content);
+                                        if let Some(text) = extract_feishu_message_text(im_type, raw_content) {
                                             let c_clone = Arc::clone(&coord);
                                             tokio::spawn(async move {
-                                                c_clone.handle_feishu_text(&open_id, &chat_id, &text, &im_msg_id).await;
+                                                c_clone
+                                                    .handle_feishu_text_with_reply(
+                                                        &open_id,
+                                                        &chat_id,
+                                                        &text,
+                                                        &im_msg_id,
+                                                        parent_id.as_deref(),
+                                                    )
+                                                    .await;
                                             });
+                                        } else {
+                                            coord.log(
+                                                "WARN",
+                                                "feishu",
+                                                format!("收到非文本/空内容飞书消息 (type={})，已跳过", im_type),
+                                            );
                                         }
                                     } else if ev_type == "card.action.trigger" || msg_type == "card" {
                                         let open_id = ev_json
                                             .pointer("/event/operator/open_id")
                                             .or_else(|| ev_json.pointer("/open_id"))
                                             .and_then(|v| v.as_str())
-                                            .unwrap_or("");
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let chat_id = ev_json
+                                            .pointer("/event/context/open_chat_id")
+                                            .or_else(|| ev_json.pointer("/open_chat_id"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let open_message_id = ev_json
+                                            .pointer("/event/context/open_message_id")
+                                            .or_else(|| ev_json.pointer("/event/open_message_id"))
+                                            .or_else(|| ev_json.pointer("/open_message_id"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let action_name = ev_json
+                                            .pointer("/event/action/name")
+                                            .or_else(|| ev_json.pointer("/action/name"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
                                         let raw_val = ev_json
                                             .pointer("/event/action/value")
                                             .or_else(|| ev_json.pointer("/action/value"))
@@ -272,7 +327,33 @@ async fn ws_supervisor_loop(
                                         } else {
                                             raw_val
                                         };
-                                        callback_resp = Some(coord.handle_card_action(open_id, &parsed_val));
+                                        let raw_form = ev_json
+                                            .pointer("/event/action/form_value")
+                                            .or_else(|| ev_json.pointer("/event/form_value"))
+                                            .or_else(|| ev_json.pointer("/action/form_value"))
+                                            .cloned()
+                                            .unwrap_or_else(|| json!({}));
+                                        let parsed_form = if let Some(s) = raw_form.as_str() {
+                                            serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                                        } else {
+                                            raw_form
+                                        };
+                                        let input_value = ev_json
+                                            .pointer("/event/action/input_value")
+                                            .or_else(|| ev_json.pointer("/action/input_value"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+
+                                        callback_resp = Some(coord.handle_card_event(CardActionEvent {
+                                            open_id,
+                                            chat_id,
+                                            open_message_id,
+                                            action_name,
+                                            action_value: parsed_val,
+                                            form_value: parsed_form,
+                                            input_value,
+                                        }));
                                     }
                                 }
                             }

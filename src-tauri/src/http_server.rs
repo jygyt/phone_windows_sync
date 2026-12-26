@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::agy_api::LsEndpoint;
 use crate::config::{AppConfigDto, WorkMode};
 use crate::coordinator::BridgeCoordinator;
 use crate::win_sys::{locate_sibling_hook_exe, install_global_plugin, plugin_status};
@@ -51,6 +52,7 @@ pub async fn spawn_local_http_server_with_callbacks(
         .route("/api/dashboard", get(handle_dashboard))
         .route("/api/status", get(handle_dashboard))
         .route("/api/hook", post(handle_hook))
+        .route("/api/ls_context", post(handle_ls_context))
         .route("/api/control", post(handle_control))
         .route("/api/config", post(handle_save_config))
         .route("/api/show", post(handle_show_window))
@@ -109,6 +111,46 @@ async fn handle_hook(State(ctx): State<ServerCtx>, Json(payload): Json<Value>) -
     Json(ctx.coord.handle_hook_event(payload).await)
 }
 
+async fn handle_ls_context(
+    State(ctx): State<ServerCtx>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let get_str = |k: &str| -> Option<String> {
+        payload
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    };
+    let address = get_str("ls_address")
+        .or_else(|| get_str("lsAddress"))
+        .unwrap_or_default();
+    let csrf_token = get_str("csrf_token")
+        .or_else(|| get_str("csrfToken"))
+        .unwrap_or_default();
+    if address.is_empty() || csrf_token.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "message": "缺少 ls_address 或 csrf_token"})),
+        );
+    }
+    ctx.coord.register_ls_context(
+        LsEndpoint {
+            address,
+            csrf_token,
+        },
+        get_str("project_id").or_else(|| get_str("projectId")),
+        get_str("workspace_name").or_else(|| get_str("workspaceName")),
+        get_str("workspace_path").or_else(|| get_str("workspacePath")),
+        get_str("conversation_id").or_else(|| get_str("conversationId")),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "message": "已注册 Antigravity 会话连接"})),
+    )
+}
+
 async fn handle_show_window(State(ctx): State<ServerCtx>) -> Json<Value> {
     if let Some(cb) = ctx.on_show_window.as_ref() {
         cb();
@@ -163,7 +205,8 @@ async fn handle_control(
             ),
         },
         "release" => {
-            let ok = ctx.coord.release_pending();
+            let req_id = payload.get("request_id").and_then(|v| v.as_str());
+            let ok = ctx.coord.release_pending_by_id(req_id);
             let msg = if ok {
                 "已释放当前挂起任务回电脑端"
             } else {
@@ -172,11 +215,12 @@ async fn handle_control(
             (StatusCode::OK, Json(json!({"ok": true, "message": msg})))
         }
         "resolve_text" => {
+            let req_id = payload.get("request_id").and_then(|v| v.as_str());
             let instr = payload
                 .get("instruction")
                 .and_then(|v| v.as_str())
                 .unwrap_or("批准并继续执行下一步计划");
-            let ok = ctx.coord.resolve_pending_with_instruction(instr);
+            let ok = ctx.coord.resolve_pending_by_id(req_id, instr);
             let msg = if ok {
                 "已下发下一步指令至电脑会话"
             } else {

@@ -78,6 +78,50 @@ pub fn run_hook_over_tcp(
     "{}".to_string()
 }
 
+/// Attaches documented Antigravity environment metadata (`_agyEnv`) to the hook JSON payload
+/// before forwarding it to the local Feishu Sync bridge so the coordinator can detect subagents
+/// and launch follow-up conversations via `ConversationService` after a turn completes.
+pub fn enrich_hook_payload_with_env<F>(raw_input: &str, mut get_env: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return raw_input.to_string();
+    }
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return raw_input.to_string();
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        return raw_input.to_string();
+    };
+
+    let mut env_obj = serde_json::Map::new();
+    for (env_key, json_key) in [
+        ("ANTIGRAVITY_LS_ADDRESS", "lsAddress"),
+        ("ANTIGRAVITY_CSRF_TOKEN", "csrfToken"),
+        ("ANTIGRAVITY_PROJECT_ID", "projectId"),
+        ("ANTIGRAVITY_CONVERSATION_ID", "conversationId"),
+        ("ANTIGRAVITY_ROOT_CONVERSATION_ID", "rootConversationId"),
+    ] {
+        if let Some(val) = get_env(env_key) {
+            let v = val.trim();
+            if !v.is_empty() {
+                env_obj.insert(json_key.to_string(), serde_json::Value::String(v.to_string()));
+            }
+        }
+    }
+
+    if !env_obj.is_empty() {
+        obj.insert("_agyEnv".to_string(), serde_json::Value::Object(env_obj));
+    }
+    parsed.to_string()
+}
+
+pub fn enrich_hook_payload_from_process_env(raw_input: &str) -> String {
+    enrich_hook_payload_with_env(raw_input, |key| std::env::var(key).ok())
+}
+
 pub fn resolve_default_hook_url() -> String {
     if let Ok(explicit) = std::env::var("PHONE_SYNC_BRIDGE_URL") {
         if !explicit.trim().is_empty() {

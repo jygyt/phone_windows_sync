@@ -26,6 +26,46 @@ fn callback_button(label: &str, value: Value, btn_type: &str) -> Value {
     })
 }
 
+/// Feishu Card JSON 2.0 top-level form container with multiline input + submit button.
+/// Note: Submit button inside `form` uses `form_action_type: "submit"` and globally unique `name`
+/// (without conflicting `behaviors`), strictly per Feishu Card JSON 2.0 specification.
+fn multiline_input_form(
+    form_name: &str,
+    input_name: &str,
+    submit_btn_name: &str,
+    label: &str,
+    placeholder: &str,
+    button_text: &str,
+) -> Value {
+    json!({
+        "tag": "form",
+        "name": form_name,
+        "direction": "vertical",
+        "elements": [
+            {
+                "tag": "input",
+                "name": input_name,
+                "required": true,
+                "input_type": "multiline_text",
+                "width": "fill",
+                "rows": 3,
+                "auto_resize": true,
+                "max_rows": 6,
+                "max_length": 1000,
+                "label": { "tag": "plain_text", "content": label },
+                "placeholder": { "tag": "plain_text", "content": placeholder }
+            },
+            {
+                "tag": "button",
+                "name": submit_btn_name,
+                "form_action_type": "submit",
+                "type": "primary",
+                "text": { "tag": "plain_text", "content": button_text }
+            }
+        ]
+    })
+}
+
 pub fn build_welcome_card(
     mode: WorkMode,
     command_guard: bool,
@@ -42,7 +82,7 @@ pub fn build_welcome_card(
         .unwrap_or_else(|| "无".to_string());
 
     let md = format!(
-        "**当前模式**：{}\n**命令审批**：{}\n**当前挂起任务**：{}\n**排队下一步指令**：{}\n\n**常用文字指令**：\n- 直接打字发送：作为下一步指令回传电脑（或加入排队）\n- `/plan` 查看最新计划文档全文 | `/full` 查看最新回复全文\n- `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 切回电脑前\n- `/guard on` 或 `/guard off` 开关终端命令手机审批",
+        "**当前模式**：{}\n**命令审批**：{}\n**当前挂起任务**：{}\n**排队下一步指令**：{}\n\n**手机交互方式**：\n- 在任务卡片输入框填写下阶段计划并点提交（支持多工作区互不干扰）\n- 在聊天框直接打字或长按引用某张卡片回复：挂起中直接续接，已结束自动拉起新会话\n- 常用口令：`/status` 状态 | `/plan` 计划全文 | `/full` 回复全文 | `/remote` 远程值守 | `/notify` 仅通知 | `/pc` 电脑前",
         mode.label(),
         guard_text,
         pending_desc,
@@ -59,7 +99,16 @@ pub fn build_welcome_card(
             "elements": [
                 { "tag": "markdown", "content": md },
                 { "tag": "hr" },
-                callback_button("📱 开启远程值守模式", json!({"action": "set_mode", "mode": "remote"}), "primary"),
+                multiline_input_form(
+                    "quick_plan_form",
+                    "next_plan",
+                    "submit_new_task",
+                    "快捷下发指令 / 下阶段计划",
+                    "输入要让电脑执行的下一步计划或新任务...",
+                    "🚀 发送计划并执行"
+                ),
+                { "tag": "hr" },
+                callback_button("📱 开启远程值守模式", json!({"action": "set_mode", "mode": "remote"}), "default"),
                 callback_button("🔔 切换为仅通知模式", json!({"action": "set_mode", "mode": "notify_only"}), "default"),
                 callback_button("💻 切回电脑前模式（暂停）", json!({"action": "set_mode", "mode": "paused"}), "default")
             ]
@@ -108,15 +157,26 @@ pub fn build_stop_card(
         json!({ "tag": "hr" }),
     ];
 
+    let submit_btn_name = format!("submit_plan_{}", request_id);
+
     let (title, template) = if waiting_for_reply {
+        elements.push(multiline_input_form(
+            "next_plan_form",
+            "next_plan",
+            &submit_btn_name,
+            "输入下阶段要执行的计划 / 修改意见",
+            "例如：按方案 B 继续实现，并补齐单元测试与接口文档...",
+            "🚀 按以上计划继续执行",
+        ));
+        elements.push(json!({ "tag": "hr" }));
         elements.push(json!({
             "tag": "markdown",
-            "content": "💡 **可直接在本聊天框打字回复具体修改意见**，或点击下方快捷按钮："
+            "content": "💡 也可直接点下方快捷按钮，或在聊天框**引用回复本卡片**发送指令："
         }));
         elements.push(callback_button(
-            "✅ 批准并继续执行下一步",
+            "✅ 直接批准并继续下一步",
             json!({"action": "continue", "request_id": request_id}),
-            "primary",
+            "default",
         ));
         if truncated || !artifact_names.is_empty() {
             elements.push(callback_button(
@@ -137,6 +197,15 @@ pub fn build_stop_card(
         ));
         ("⏳ AI 已完成当前步，等待你的下一步指令", "blue")
     } else {
+        elements.push(multiline_input_form(
+            "next_plan_form",
+            "next_plan",
+            &submit_btn_name,
+            "输入下阶段要执行的计划（将自动拉起新会话继续）",
+            "本轮已完成，直接输入下一阶段要执行的任务或指令...",
+            "🚀 按以上计划继续执行",
+        ));
+        elements.push(json!({ "tag": "hr" }));
         if truncated || !artifact_names.is_empty() {
             elements.push(callback_button(
                 "📄 发送完整回复与计划全文",
@@ -147,9 +216,9 @@ pub fn build_stop_card(
         elements.push(callback_button(
             "📱 切换为远程值守模式",
             json!({"action": "set_mode", "mode": "remote"}),
-            "primary",
+            "default",
         ));
-        ("✅ AI 已完成当前回合（仅通知模式）", "turquoise")
+        ("✅ AI 已完成当前回合（可输入下阶段计划继续）", "turquoise")
     };
 
     json!({
@@ -202,13 +271,22 @@ pub fn build_ask_question_card(
         }
         lines.push(String::new());
     }
-    lines.push("💡 点击下方选项按钮，或直接在聊天框打字输入自定义回答：".to_string());
+    lines.push("💡 点击下方选项按钮，或在卡片输入框填写自定义回答：".to_string());
 
     let mut elements = vec![
         json!({ "tag": "markdown", "content": lines.join("\n") }),
         json!({ "tag": "hr" }),
     ];
     elements.extend(buttons);
+    elements.push(json!({ "tag": "hr" }));
+    elements.push(multiline_input_form(
+        "custom_answer_form",
+        "custom_answer",
+        &format!("submit_answer_{}", request_id),
+        "自定义回答",
+        "输入你的具体选择或补充说明...",
+        "✉️ 提交自定义回答",
+    ));
     elements.push(callback_button(
         "💻 释放回电脑端回答",
         json!({"action": "switch_pc", "request_id": request_id}),
@@ -234,8 +312,16 @@ pub fn build_command_guard_card(
     let (cmd_preview, _) = truncate_chars(command_line, 700);
     let md = format!(
         "**工作区**：`{}`\n**用途说明**：{}\n**待执行命令**：\n```\n{}\n```",
-        if workspace_name.is_empty() { "默认工作区" } else { workspace_name },
-        if tool_summary.is_empty() { "执行终端命令" } else { tool_summary },
+        if workspace_name.is_empty() {
+            "默认工作区"
+        } else {
+            workspace_name
+        },
+        if tool_summary.is_empty() {
+            "执行终端命令"
+        } else {
+            tool_summary
+        },
         cmd_preview
     );
     json!({
@@ -266,7 +352,11 @@ pub fn build_alert_card(title: &str, workspace_name: &str, message: &str) -> Val
             "elements": [
                 {
                     "tag": "markdown",
-                    "content": format!("**工作区**：`{}`\n\n{}", if workspace_name.is_empty() { "默认工作区" } else { workspace_name }, message)
+                    "content": format!(
+                        "**工作区**：`{}`\n\n{}",
+                        if workspace_name.is_empty() { "默认工作区" } else { workspace_name },
+                        message
+                    )
                 }
             ]
         }

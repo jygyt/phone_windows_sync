@@ -50,21 +50,28 @@ export const bridgeApi = {
     return r.message;
   },
 
-  async releasePending(): Promise<string> {
+  async releasePending(requestId?: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("release_pending_task");
+      return invoke<string>("release_pending_task", { requestId: requestId ?? null });
     }
-    const r = await httpFallback<{ message: string }>("/api/control", "POST", { action: "release" });
+    const r = await httpFallback<{ message: string }>("/api/control", "POST", {
+      action: "release",
+      request_id: requestId,
+    });
     return r.message;
   },
 
-  async resolvePendingWithText(instruction: string): Promise<string> {
+  async resolvePendingWithText(instruction: string, requestId?: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("resolve_pending_from_pc", { instruction });
+      return invoke<string>("resolve_pending_from_pc", {
+        instruction,
+        requestId: requestId ?? null,
+      });
     }
     const r = await httpFallback<{ message: string }>("/api/control", "POST", {
       action: "resolve_text",
       instruction,
+      request_id: requestId,
     });
     return r.message;
   },
